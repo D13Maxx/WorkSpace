@@ -319,7 +319,8 @@ a bit like LTspice or Multisim but for software:
   not wait for an answer.
 - **Details:** right-click a part or a wire to set what it should do (the agent
   builds from this), its load, its speed, its error rate and how many copies
-  run.
+  run. Tick **Keeps state in its own memory** for a service that holds
+  sessions, carts or counters itself rather than in a cache or database.
 - **Contracts** say what a part does, not just how it looks: its
   **operations** (`createOrder` takes `items, customerId`, returns `orderId`),
   the **data it keeps** and its **rules**, one per line. Set them in a part's
@@ -332,9 +333,15 @@ a bit like LTspice or Multisim but for software:
 - **Run** simulates steady traffic through the drawing. Each wire shows its
   requests per second and each part its load, latency and how full it is.
   Findings are listed as **Bug** (connectors a part does not take, loops that
-  wait on themselves, parts nothing reaches), **Scaling** (overloaded parts
+  wait on themselves, parts nothing reaches, state kept in memory across
+  several copies, where requests land on a copy that never saw it),
+  **Scaling** (overloaded parts
   and how many copies they need, how far the load can grow) and **Deploy**
-  (requests past a 30 s timeout, single points of failure, low success rates).
+  (requests past a 30 s timeout, single points of failure, low success rates,
+  state kept in memory that every restart loses). The fix it suggests for
+  state is an external state store: the cache or database the part already
+  talks to, or a new one. The agent is told to keep every service stateless
+  unless it is ticked.
   The load slider runs it at 0.1× to 50×, and **Simulate this part failing**
   takes one part down.
 - **Build with agent** (enabled once Run finds no bugs) saves, then opens a

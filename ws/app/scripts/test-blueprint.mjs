@@ -162,4 +162,34 @@ const cal = calibrate(shop, { api: { requests: 100, failures: 2, p50: 40 }, db: 
 assert.deepEqual(cal.api, { latency: 30, errorRate: 0.02 });
 assert.deepEqual(cal.db, { latency: 5, errorRate: 0 });
 
+// State kept in a service's own memory: lost between copies and on restart.
+const sessions = (copies, withCache) => ({
+  ...emptyBlueprint("sessions"),
+  parts: [part("users", "users"), { ...part("api", "api", { replicas: copies }), memory: true }, part("db", "db"), ...(withCache ? [part("cache", "cache")] : [])],
+  wires: [wire("users", "api", "http"), wire("api", "db", "sql"), ...(withCache ? [wire("api", "cache", "kv")] : [])],
+});
+sim = simulate(sessions(3, false));
+assert.ok(has(sim, "bug", "api keeps state in memory but runs 3 copies"));
+// A warning, not an error: sticky sessions are a real choice, so it does not block a build.
+assert.equal(sim.findings.find((f) => f.text.includes("keeps state in memory")).level, "warning");
+// It names the store it already talks to (the db, the first one wired).
+assert.ok(has(sim, "bug", "Keep that state in db, which it already talks to"));
+assert.ok(!has(sim, "deploy", "every restart or deploy loses it"));
+sim = simulate(sessions(1, false));
+assert.ok(has(sim, "deploy", "api keeps state in memory, so every restart or deploy loses it"));
+assert.ok(!has(sim, "bug", "keeps state in memory but runs"));
+// Without a store wired it suggests one.
+sim = simulate({ ...sessions(2, false), parts: sessions(2, false).parts.filter((p) => p.id !== "db"), wires: [wire("users", "api", "http")] });
+assert.ok(has(sim, "bug", "a cache or database part (an external state store)"));
+// Unticked, or failed in the simulation: no finding.
+sim = simulate({ ...sessions(3, true), parts: sessions(3, true).parts.map((p) => ({ ...p, memory: undefined })) });
+assert.ok(!sim.findings.some((f) => f.text.includes("keeps state in memory")));
+sim = simulate(sessions(3, true), 1, new Set(["api"]));
+assert.ok(!sim.findings.some((f) => f.text.includes("keeps state in memory")));
+// The flag survives saving, and the agent is told.
+assert.equal(parseBlueprint(blueprintText(sessions(2, true)), "s").parts[1].memory, true);
+const statePrompt = buildPrompt(sessions(2, true), "s.blueprint", "", simulate(sessions(2, true)));
+assert.ok(statePrompt.includes("keeps state in its own memory"));
+assert.ok(statePrompt.includes("Keep every part that does not hold data stateless"));
+
 console.log("blueprint model: ok");

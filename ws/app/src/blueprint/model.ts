@@ -126,6 +126,8 @@ export interface Part {
   code?: string;
   /** What this one does, over its type's. */
   contract?: Contract;
+  /** Keeps state (sessions, carts, counters) in its own memory, not in a store part. */
+  memory?: boolean;
 }
 
 export interface Wire {
@@ -662,6 +664,19 @@ export function simulate(bp: Blueprint, scale = 1, down: Set<string> = new Set()
     }
   }
 
+  // ---- state kept in a part's own memory: lost between copies and on restart
+  for (const p of bp.parts) {
+    if (!p.memory || down.has(p.id) || typeOf(bp, p).stateful) continue;
+    const store = bp.wires.map((w) => (w.from === p.id ? byId.get(w.to) : undefined)).find((q) => q && typeOf(bp, q).stateful);
+    const where = store ? `${name(store.id)}, which it already talks to` : "a cache or database part (an external state store)";
+    const copies = Math.max(1, value(bp, p, "replicas"));
+    if (copies > 1) {
+      add("warning", "bug", `${name(p.id)} keeps state in memory but runs ${copies} copies: a request can land on a copy that never saw it, so sessions and carts vanish at random. Keep that state in ${where}, or pin each user to one copy (sticky sessions), which still loses it when that copy restarts.`, store ? [p.id, store.id] : [p.id]);
+    } else {
+      add("warning", "deploy", `${name(p.id)} keeps state in memory, so every restart or deploy loses it, and a second copy would not share it. Keep it in ${where}.`, store ? [p.id, store.id] : [p.id]);
+    }
+  }
+
   // ---- scaling
   let worst: { id: string; u: number } | null = null;
   for (const p of bp.parts) {
@@ -751,6 +766,7 @@ export function buildPrompt(bp: Blueprint, file: string, dir: string, sim: SimRe
       value(bp, p, "latency") > 0 ? `about ${ms(value(bp, p, "latency"))} per request` : "",
       copies > 1 ? `${copies} copies` : "",
       t.stateful ? "holds data" : "",
+      p.memory && !t.stateful ? "keeps state in its own memory" : "",
     ].filter(Boolean);
     lines.push(`- **${p.label}** (id \`${p.id}\`; ${facts.join("; ")})${t.description ? ` — ${t.description}` : ""}`);
     if (p.code) lines.push(`  - Its code so far: \`${p.code}\``);
@@ -798,6 +814,7 @@ export function buildPrompt(bp: Blueprint, file: string, dir: string, sim: SimRe
   for (const f of sim.findings) lines.push(`- ${f.level}: ${f.text}`);
   lines.push("", `The full blueprint (every number and note) is the JSON in \`${file}\`; read it if you need more detail.`);
   lines.push("", `Build every operation each part lists, with the names, inputs and outputs given, and follow its rules.`);
+  lines.push("", `Keep every part that does not hold data stateless: anything that must outlive one request (sessions, carts, work in progress) goes in a part that holds data (a database, cache or queue), so any copy can answer and a restart loses nothing. Only a part marked as keeping state in its own memory keeps it there.`);
   lines.push("", `When the code is written, update \`${file}\` in two ways and change nothing else in it:`);
   lines.push(`1. Give each entry in "parts" a "code" field with the file or folder you wrote for it, relative to the blueprint's folder (for example "code": "services/orders-api").`);
   lines.push(`2. Add a top-level "sandbox" object, so Workspace can start the system and measure each part: {"start": the one command that starts every part locally (for example "docker compose up --build"), "stop": a command that stops it when ending start is not enough (for example "docker compose down"; leave it out otherwise), "dir": the folder to run them in, relative to the blueprint's folder (leave it out for that folder), "ready": a localhost URL that answers once everything is up, "probes": {"<part id>": {"method": "GET" or "POST", "url": a localhost URL that exercises that part, through one of its operations where it has them, "body": the JSON request body, if it needs one}}}. Give a probe to every part that answers requests directly; leave out the ones only reached through another part (a database, a queue).`);

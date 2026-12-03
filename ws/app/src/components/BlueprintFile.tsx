@@ -66,6 +66,7 @@ import {
   simulate,
   typeOf,
   upsert,
+  value,
   withLibrary,
   type Blueprint,
   type ConnectorType,
@@ -1258,6 +1259,16 @@ function Details({
             }
           />
         ))}
+        {!t.stateful && !(value(bp, part, "source") > 0) && (
+          <label className="bp-check">
+            <input
+              type="checkbox"
+              checked={!!part.memory}
+              onChange={(e) => setPart(part.id, (p) => ({ ...p, memory: e.target.checked || undefined }))}
+            />
+            Keeps state in its own memory (sessions, carts, counters)
+          </label>
+        )}
         {(t.settings ?? []).length > 0 && <h4>Settings</h4>}
         {(t.settings ?? []).map((s) => (
           <SettingField
