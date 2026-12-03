@@ -84,6 +84,12 @@ pub trait ToolHost: Send + Sync + std::fmt::Debug {
     fn isolate(&self, _id: &str) -> Option<Result<Isolated, String>> {
         None
     }
+
+    /// The copy [`ToolHost::isolate`] made for `id`, from snapshot `base`, if
+    /// it is still there: for a team run Workspace closed on.
+    fn reopen(&self, _id: &str, _base: &str) -> Option<Result<Isolated, String>> {
+        None
+    }
 }
 
 /// Commits a helper's work given a message; whether there was any.
@@ -129,6 +135,24 @@ impl ToolSet {
             .iter()
             .find(|h| h.specs().iter().any(|s| s.name == name))
     }
+
+    /// A copy from the first host that makes one, working alongside the
+    /// other hosts as they are.
+    fn copy_with(
+        &self,
+        make: impl Fn(&dyn ToolHost) -> Option<Result<Isolated, String>>,
+    ) -> Option<Result<Isolated, String>> {
+        self.0.iter().enumerate().find_map(|(i, h)| {
+            make(h.as_ref()).map(|made| {
+                made.map(|mut iso| {
+                    let mut hosts = self.0.clone();
+                    hosts[i] = iso.host;
+                    iso.host = std::sync::Arc::new(Self(hosts));
+                    iso
+                })
+            })
+        })
+    }
 }
 
 #[async_trait::async_trait]
@@ -158,16 +182,11 @@ impl ToolHost for ToolSet {
     /// The first host that can make a copy does; the others (skills, tool
     /// servers) are shared as they are.
     fn isolate(&self, id: &str) -> Option<Result<Isolated, String>> {
-        self.0.iter().enumerate().find_map(|(i, h)| {
-            h.isolate(id).map(|made| {
-                made.map(|mut iso| {
-                    let mut hosts = self.0.clone();
-                    hosts[i] = iso.host;
-                    iso.host = std::sync::Arc::new(Self(hosts));
-                    iso
-                })
-            })
-        })
+        self.copy_with(|h| h.isolate(id))
+    }
+
+    fn reopen(&self, id: &str, base: &str) -> Option<Result<Isolated, String>> {
+        self.copy_with(|h| h.reopen(id, base))
     }
 
     async fn call(&self, name: &str, args: serde_json::Value) -> ToolOutput {

@@ -436,6 +436,15 @@ select:focus {
   color: var(--danger);
   background: var(--danger-dim);
 }
+.resume-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text);
+}
+.resume-banner span {
+  flex: 1;
+}
 
 .composer {
   display: flex;

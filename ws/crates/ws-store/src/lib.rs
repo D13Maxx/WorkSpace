@@ -11,6 +11,7 @@ pub mod encryption;
 pub mod error;
 pub mod migrations;
 pub mod store;
+pub mod team_runs;
 
 pub use blobs::BlobStore;
 pub use crypt::DataKey;
@@ -18,3 +19,4 @@ pub use encryption::open_data;
 pub use error::{Result, StoreError};
 pub use migrations::{latest_version, migrate};
 pub use store::{Draft, FileEdit, NewMessage, Store, StoredProfile, StoredProvider};
+pub use team_runs::{TeamNote, TeamRun};

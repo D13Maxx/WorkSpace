@@ -48,14 +48,66 @@ fn git(root: &str, args: &[&str]) -> Result<String, String> {
 /// # Errors
 /// Git fails partway, for example the branch already exists.
 pub fn create(root: &str, id: &str) -> Result<Option<Worktree>, String> {
-    let Ok(top) = git(root, &["rev-parse", "--show-toplevel"]) else {
+    let Some(at) = place(root, id)? else {
         return Ok(None);
     };
-    // The open folder's place in the repository, as "sub/dir/" or "".
+    let base = snapshot(&at.repo)?;
+    git(
+        &at.repo,
+        &["worktree", "add", "-q", "-b", &at.branch, &at.top, &base],
+    )?;
+    Ok(Some(at.into_worktree(base)))
+}
+
+/// The worktree [`create`] made for helper `id`, from `base`, if it is still
+/// there: a run Workspace closed on picks its copy up again. `None` once it
+/// is gone, or outside git.
+///
+/// # Errors
+/// Git fails.
+pub fn reopen(root: &str, id: &str, base: &str) -> Result<Option<Worktree>, String> {
+    let Some(at) = place(root, id)? else {
+        return Ok(None);
+    };
+    if !Path::new(&at.top).is_dir() || !exists(&at.repo, &at.branch) {
+        return Ok(None);
+    }
+    Ok(Some(at.into_worktree(base.to_owned())))
+}
+
+/// Where helper `id`'s worktree goes.
+struct Place {
+    /// The repository's top folder.
+    repo: String,
+    /// The open folder's place in the repository, as "sub/dir/" or "".
+    prefix: String,
+    /// The worktree's top folder.
+    top: String,
+    branch: String,
+}
+
+impl Place {
+    fn into_worktree(self, base: String) -> Worktree {
+        let folder = Path::new(&self.top)
+            .join(&self.prefix)
+            .to_string_lossy()
+            .into_owned();
+        Worktree {
+            folder,
+            top: self.top,
+            branch: self.branch,
+            base,
+        }
+    }
+}
+
+fn place(root: &str, id: &str) -> Result<Option<Place>, String> {
+    let Ok(repo) = git(root, &["rev-parse", "--show-toplevel"]) else {
+        return Ok(None);
+    };
     let prefix = git(root, &["rev-parse", "--show-prefix"])?;
-    let base = snapshot(&top)?;
     let common = git(
-        &top,
+        &repo,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?;
     let name: String = id
@@ -69,22 +121,12 @@ pub fn create(root: &str, id: &str) -> Result<Option<Worktree>, String> {
         })
         .take(48)
         .collect();
-    let path = Path::new(&common).join("ws-worktrees").join(&name);
-    let path = path.to_string_lossy().into_owned();
-    let branch = format!("ws/{name}");
-    git(
-        &top,
-        &["worktree", "add", "-q", "-b", &branch, &path, &base],
-    )?;
-    let folder = Path::new(&path)
-        .join(&prefix)
-        .to_string_lossy()
-        .into_owned();
-    Ok(Some(Worktree {
-        folder,
-        top: path,
-        branch,
-        base,
+    let top = Path::new(&common).join("ws-worktrees").join(&name);
+    Ok(Some(Place {
+        repo,
+        prefix,
+        top: top.to_string_lossy().into_owned(),
+        branch: format!("ws/{name}"),
     }))
 }
 
@@ -366,6 +408,21 @@ mod tests {
         assert_eq!(read(root, "a.txt"), "one\ntwo\n");
         assert!(!Path::new(&wt.top).exists());
         assert_eq!(changes(root, &wt.base, &wt.branch).unwrap(), None);
+    }
+
+    #[test]
+    fn a_worktree_left_by_a_closed_run_reopens_with_its_work() {
+        let Some(dir) = repo() else { return };
+        let root = dir.path().to_str().unwrap();
+        let wt = create(root, "team-c1").unwrap().unwrap();
+        std::fs::write(Path::new(&wt.folder).join("a.txt"), "half done\n").unwrap();
+        let again = reopen(root, "team-c1", &wt.base).unwrap().unwrap();
+        assert_eq!(again, wt);
+        assert_eq!(read(&again.folder, "a.txt"), "half done\n");
+        // Gone once discarded; never made for another id.
+        assert_eq!(reopen(root, "team-c2", &wt.base).unwrap(), None);
+        discard(root, &wt.branch).unwrap();
+        assert_eq!(reopen(root, "team-c1", &wt.base).unwrap(), None);
     }
 
     #[test]

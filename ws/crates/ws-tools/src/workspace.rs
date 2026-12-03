@@ -119,6 +119,34 @@ fn git_bash() -> Option<std::path::PathBuf> {
 }
 
 impl Workspace {
+    /// The tools working in worktree `wt` of the project at `root`.
+    fn in_copy(&self, root: String, wt: crate::worktree::Worktree) -> ws_core::Isolated {
+        let host = Self {
+            open: Mutex::new((Some(wt.folder.clone()), None)),
+            chooser: None,
+            chosen: Mutex::default(),
+            index: self.index.clone(),
+            bash: self.bash.clone(),
+            plugin_root: self.plugin_root.clone(),
+            isolated: true,
+        };
+        let (top, project, branch) = (wt.top.clone(), root.clone(), wt.branch.clone());
+        ws_core::Isolated {
+            host: Arc::new(host),
+            root,
+            folder: wt.folder,
+            branch: wt.branch,
+            base: wt.base,
+            seal: Box::new(move |message| {
+                let changed = crate::worktree::seal(&top, message)?;
+                if !changed {
+                    crate::worktree::discard(&project, &branch)?;
+                }
+                Ok(changed)
+            }),
+        }
+    }
+
     #[must_use]
     pub fn new(plugin_root: Option<std::path::PathBuf>) -> Self {
         Self {
@@ -614,35 +642,20 @@ impl ToolHost for Workspace {
     fn isolate(&self, id: &str) -> Option<Result<ws_core::Isolated, String>> {
         let root = self.folder()?;
         // shortcut: runs git on the async thread (a snapshot is ~a second on a big repo); move to spawn_blocking if helpers start slowly.
-        let wt = match crate::worktree::create(&root, id) {
-            Ok(Some(wt)) => wt,
-            Ok(None) => return None,
-            Err(e) => return Some(Err(e)),
-        };
-        let host = Self {
-            open: Mutex::new((Some(wt.folder.clone()), None)),
-            chooser: None,
-            chosen: Mutex::default(),
-            index: self.index.clone(),
-            bash: self.bash.clone(),
-            plugin_root: self.plugin_root.clone(),
-            isolated: true,
-        };
-        let (top, project, branch) = (wt.top.clone(), root.clone(), wt.branch.clone());
-        Some(Ok(ws_core::Isolated {
-            host: Arc::new(host),
-            root,
-            folder: wt.folder,
-            branch: wt.branch,
-            base: wt.base,
-            seal: Box::new(move |message| {
-                let changed = crate::worktree::seal(&top, message)?;
-                if !changed {
-                    crate::worktree::discard(&project, &branch)?;
-                }
-                Ok(changed)
-            }),
-        }))
+        match crate::worktree::create(&root, id) {
+            Ok(Some(wt)) => Some(Ok(self.in_copy(root, wt))),
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    fn reopen(&self, id: &str, base: &str) -> Option<Result<ws_core::Isolated, String>> {
+        let root = self.folder()?;
+        match crate::worktree::reopen(&root, id, base) {
+            Ok(Some(wt)) => Some(Ok(self.in_copy(root, wt))),
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
+        }
     }
 
     async fn call(&self, name: &str, args: Value) -> ToolOutput {

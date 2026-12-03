@@ -522,6 +522,10 @@ export const api = {
 
   /** Tell the team working in a chat something, mid-run; returns the saved line. */
   teamNote: (conversation: string, text: string) => invoke<TeamLine>("team_note", { conversation, text }),
+  /** Chats whose team run was cut off when Workspace closed. */
+  interruptedTeamRuns: () => invoke<string[]>("interrupted_team_runs"),
+  /** End a cut-off run without resuming: its work so far stays on its branch. */
+  endTeamRun: (conversation: string) => invoke<void>("end_team_run", { conversation }),
 
   approvalRules: () => invoke<ApprovalRules>("approval_rules"),
 
