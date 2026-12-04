@@ -985,9 +985,12 @@ async fn a_worker_whose_connection_drops_retries_the_same_model_before_falling_b
         !heard(&requests[2], "half"),
         "the cut-off round starts clean"
     );
+    assert_eq!(helper_retries(&h, conv), 1);
+}
 
-    let retries = h
-        .store
+/// How many times helpers waited and tried a step again in `conv`.
+fn helper_retries(h: &Harness, conv: ws_context::ConvId) -> usize {
+    h.store
         .lock()
         .unwrap()
         .list_events(conv)
@@ -998,8 +1001,17 @@ async fn a_worker_whose_connection_drops_retries_the_same_model_before_falling_b
             _ => Vec::new(),
         })
         .filter(|e| matches!(e, ws_context::HelperEntry::Retry { .. }))
-        .count();
-    assert_eq!(retries, 1);
+        .count()
+}
+
+fn rate_limit() -> Scripted {
+    Scripted::RefusesToStart {
+        error: ws_context::BackendError::Http {
+            backend: "fake".into(),
+            status: 429,
+            message: "Rate limit reached on tokens per minute".to_owned(),
+        },
+    }
 }
 
 /// The worker's models when its first reply is rate limited, with these fallbacks.
@@ -1007,13 +1019,7 @@ async fn rate_limited_worker(fallbacks: Vec<ModelRef>) -> (Vec<String>, usize) {
     let h = harness_full(
         vec![
             dispatch("d1", "worker"),
-            Scripted::RefusesToStart {
-                error: ws_context::BackendError::Http {
-                    backend: "fake".into(),
-                    status: 429,
-                    message: "Rate limit reached on tokens per minute".to_owned(),
-                },
-            },
+            rate_limit(),
             Scripted::Text(vec!["done".to_owned()]),
             Scripted::Text(vec!["all done".to_owned()]),
         ],
@@ -1029,20 +1035,34 @@ async fn rate_limited_worker(fallbacks: Vec<ModelRef>) -> (Vec<String>, usize) {
         .iter()
         .map(|r| r.model.model_id.clone())
         .collect();
-    let retries = h
-        .store
-        .lock()
-        .unwrap()
-        .list_events(conv)
-        .unwrap()
-        .into_iter()
-        .flat_map(|e| match e.kind {
-            ws_context::EventKind::HelperLog { entries, .. } => entries,
-            _ => Vec::new(),
-        })
-        .filter(|e| matches!(e, ws_context::HelperEntry::Retry { .. }))
-        .count();
-    (models, retries)
+    (models, helper_retries(&h, conv))
+}
+
+#[tokio::test]
+async fn a_worker_gets_every_wait_again_for_each_step_it_is_rate_limited_on() {
+    // One wait each time: a worker that spent it on its first step still
+    // waits out a rate limit on a later one.
+    let h = harness_full(
+        vec![
+            dispatch("d1", "worker"),
+            rate_limit(),
+            Scripted::calls("w1", "read_file", "{}"),
+            rate_limit(),
+            Scripted::Text(vec!["done".to_owned()]),
+            Scripted::Text(vec!["all done".to_owned()]),
+        ],
+        worker_agents(),
+        vec![std::time::Duration::ZERO],
+    );
+    let conv = h.conversation();
+    run(&h, conv, true).await;
+    assert_eq!(helper_retries(&h, conv), 2);
+    let requests = h.backend.requests();
+    assert_eq!(requests.len(), 6);
+    assert!(
+        heard(&requests[5], "done") && !heard(&requests[5], "Rate limit"),
+        "the lead hears the worker's report, not its failure"
+    );
 }
 
 #[tokio::test]

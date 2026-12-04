@@ -2027,6 +2027,8 @@ impl Orchestrator {
                 // The failed round is tried again on the new model.
                 continue;
             }
+            // The waits are per step: a long task meets many passing rate limits.
+            reconnects = 0;
 
             if !text.trim().is_empty() {
                 step(
