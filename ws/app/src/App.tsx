@@ -4,7 +4,7 @@ import { AgentView } from "./components/AgentView";
 import { latestWorkers, teamChat } from "./agents";
 import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { api, ask, claudeFirst, pickFolder, preferredModel, rememberModel, type ContextView, type HelperLog, type ModelOption, type TeamLine, type Thread, type TurnEvent } from "./api";
+import { api, ask, claudeFirst, pickFolder, preferredModel, rememberModel, type BoardEntry, type ContextView, type HelperLog, type ModelOption, type TeamLine, type Thread, type TurnEvent } from "./api";
 import { Sidebar } from "./components/Sidebar";
 import { Composer } from "./components/Composer";
 import { MessageList } from "./components/MessageList";
@@ -357,6 +357,13 @@ export default function App() {
   );
   const needYou = workers.filter((w) => w.status === "needs-you").length + questions.length;
   const team = useMemo(() => teamChat(thread?.team ?? [], liveTeam, workers), [thread, liveTeam, workers]);
+  // The team's shared board, read again whenever a write shows in the chat.
+  const boardWrites = team.filter((m) => m.what === "board").length;
+  const [teamBoard, setTeamBoard] = useState<BoardEntry[]>([]);
+  useEffect(() => {
+    if (!active) return setTeamBoard([]);
+    api.teamBoard(active).then(setTeamBoard, () => setTeamBoard([]));
+  }, [active, busy, boardWrites]);
 
   const commandList: Command[] = [
     { id: "folder.open", label: "Open folder", run: () => void pickFolder().then((f) => f && addFolder(f)) },
@@ -860,6 +867,7 @@ export default function App() {
             workers={workers}
             busy={busy}
             team={team}
+            board={teamBoard}
             questions={questions}
             onReply={reply}
             onNote={

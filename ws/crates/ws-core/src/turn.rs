@@ -14,8 +14,9 @@
 //!   partial text under a status that says what happened.
 
 use crate::agents::{
-    ASK_USER, Agents, Channel, DISPATCH_AGENT, MAX_NOTE_CHARS, MAX_POSTS_PER_HELPER, Note,
-    POST_MESSAGE, WAIT_FOR_TEAM, ask_spec, lead_post_spec, post_spec, wait_spec,
+    ASK_USER, Agents, BOARD_READ, BOARD_WRITE, Channel, DISPATCH_AGENT, MAX_BOARD_KEY_CHARS,
+    MAX_BOARD_KEYS, MAX_NOTE_CHARS, MAX_POSTS_PER_HELPER, Note, POST_MESSAGE, WAIT_FOR_TEAM,
+    ask_spec, board_specs, lead_post_spec, post_spec, wait_spec,
 };
 use crate::error::{CoreError, Result};
 use crate::events::TurnEvent;
@@ -710,6 +711,7 @@ impl Orchestrator {
                             specs.push(wait_spec());
                             specs.push(lead_post_spec());
                             specs.push(ask_spec());
+                            specs.extend(board_specs());
                         }
                     }
                     specs
@@ -1470,6 +1472,9 @@ impl Orchestrator {
             Ok(v) => v,
             Err(e) => return ToolOutput::error(format!("the arguments were not valid JSON: {e}")),
         };
+        if call.name == BOARD_READ || call.name == BOARD_WRITE {
+            return self.board_call(conv, call, &args, helper, events).await;
+        }
         if call.name == POST_MESSAGE {
             let (Some(from), Some(text)) = (helper, args["text"].as_str()) else {
                 return ToolOutput::error("post_message is for helpers and needs \"text\"");
@@ -1481,10 +1486,7 @@ impl Orchestrator {
                 text: text.to_owned(),
             };
             return if self.post_note(conv, note) {
-                // `from` is "agent (dispatch id)", as run_agent_steps names it.
-                let (agent, dispatch) = from
-                    .rsplit_once(" (")
-                    .map_or((from, ""), |(a, d)| (a, d.trim_end_matches(')')));
+                let (agent, dispatch) = sender(from);
                 self.team(
                     conv,
                     events,
@@ -1584,6 +1586,88 @@ impl Orchestrator {
             out.text.push_str("\n[output truncated]");
         }
         out
+    }
+
+    /// The team's shared board: `board_read` and `board_write`, for the lead
+    /// (no `helper`) and its workers. A write shows in the team chat.
+    async fn board_call(
+        &self,
+        conv: ConvId,
+        call: &PendingCall,
+        args: &serde_json::Value,
+        helper: Option<&str>,
+        events: &mpsc::Sender<TurnEvent>,
+    ) -> ToolOutput {
+        let board = match self.with_store(|s| Ok(s.team_board(conv)?)) {
+            Ok(b) => b,
+            Err(e) => return ToolOutput::error(format!("the board could not be read: {e}")),
+        };
+        let line = |e: &ws_store::BoardEntry| {
+            format!(
+                "{} (version {}, by {}): {}",
+                e.key, e.version, e.author, e.value
+            )
+        };
+        let missing = |key: &str| format!("{key} is not on the board; write it with version 0.");
+        if call.name == BOARD_READ {
+            let key = args["key"].as_str().map(str::trim);
+            let shown: Vec<String> = board
+                .iter()
+                .filter(|e| key.is_none_or(|k| e.key == k))
+                .map(line)
+                .collect();
+            return ToolOutput::ok(match key {
+                _ if !shown.is_empty() => shown.join("\n"),
+                Some(k) => missing(k),
+                None => "The board is empty.".to_owned(),
+            });
+        }
+        let (Some(key), Some(value), Some(version)) = (
+            args["key"].as_str().map(str::trim),
+            args["value"].as_str(),
+            args["version"].as_i64(),
+        ) else {
+            return ToolOutput::error("board_write needs \"key\", \"value\" and \"version\"");
+        };
+        if key.is_empty() || key.chars().count() > MAX_BOARD_KEY_CHARS {
+            return ToolOutput::error(format!("a key is 1 to {MAX_BOARD_KEY_CHARS} characters"));
+        }
+        if board.len() >= MAX_BOARD_KEYS && !board.iter().any(|e| e.key == key) {
+            return ToolOutput::error(format!(
+                "the board is full ({MAX_BOARD_KEYS} keys): update an entry instead"
+            ));
+        }
+        let value: String = value.chars().take(MAX_NOTE_CHARS).collect();
+        let (agent, dispatch) = helper.map_or((LEAD, ""), sender);
+        match self.with_store(|s| Ok(s.write_team_board(conv, key, &value, agent, version)?)) {
+            Ok(Some(now)) => {
+                self.team(
+                    conv,
+                    events,
+                    TeamPost {
+                        what: TeamWhat::Board,
+                        from: agent.to_owned(),
+                        dispatch: dispatch.to_owned(),
+                        to: Some(key.to_owned()),
+                        text: value,
+                    },
+                )
+                .await;
+                ToolOutput::ok(format!("{key} is now at version {now}."))
+            }
+            // Changed since this call read the board, too: the next try says how.
+            Ok(None) => ToolOutput::error(board.iter().find(|e| e.key == key).map_or_else(
+                || missing(key),
+                |e| {
+                    format!(
+                        "{key} changed since you read it, so nothing was written. It is now:\n{}\nMerge your change into it and write again with version {}.",
+                        line(e),
+                        e.version
+                    )
+                },
+            )),
+            Err(e) => ToolOutput::error(format!("the board could not be saved: {e}")),
+        }
     }
 
     /// Save a line of the team chat and show it live. Saving can fail without
@@ -1828,6 +1912,9 @@ impl Orchestrator {
         // stack them up. The coordinator asks, and names the folder in the brief.
         tools.retain(|t| t.name != "choose_location");
         tools.push(post_spec());
+        if self.team_convs.lock().is_ok_and(|t| t.contains(&conv)) {
+            tools.extend(board_specs());
+        }
         let me = format!("{agent} ({})", call.call_id);
         let mut seen = 0;
         let mut system = format!("{}\n\n{AGENT_NOTE}", def.body.trim());
@@ -2641,6 +2728,13 @@ fn memory_from_json(json: &str) -> Option<Vec<RenderedMessage>> {
             })
             .collect(),
     )
+}
+
+/// A helper's agent name and dispatch id, from the "agent (dispatch id)" that
+/// run_agent_steps names it by.
+fn sender(from: &str) -> (&str, &str) {
+    from.rsplit_once(" (")
+        .map_or((from, ""), |(a, d)| (a, d.trim_end_matches(')')))
 }
 
 #[cfg(test)]

@@ -3038,6 +3038,32 @@ body.resizing-v {
 .team-what.failed {
   color: var(--danger);
 }
+.team-what.board {
+  color: var(--accent);
+}
+.shared-board {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  margin: 0;
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.board-entry {
+  border-left: 3px solid var(--accent);
+  padding: 4px 0 4px 10px;
+}
+.board-entry dt {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.board-entry dd {
+  margin: 0;
+}
 .team-text {
   margin: 4px 0 0;
   white-space: pre-wrap;

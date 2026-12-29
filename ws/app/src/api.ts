@@ -136,14 +136,24 @@ export interface TeamLine {
   id: string;
   /** RFC 3339. */
   at: string;
-  what: "brief" | "note" | "report" | "failed" | "question" | "answer";
+  what: "brief" | "note" | "report" | "failed" | "question" | "answer" | "board";
   /** "lead", or the helper's agent name. */
   from: string;
   /** The dispatch_agent call of the helper it is from, or for. */
   dispatch: string;
-  /** A helper's name or id, or "lead"; null means everyone. */
+  /** A helper's name or id, or "lead"; null means everyone. For a board write, its key. */
   to: string | null;
   text: string;
+}
+
+/** One entry on a team's shared board. */
+export interface BoardEntry {
+  key: string;
+  value: string;
+  /** 1 when first written, one more with each write. */
+  version: number;
+  /** "lead", or the agent that wrote it. */
+  author: string;
 }
 
 export type HelperEntry =
@@ -526,6 +536,8 @@ export const api = {
   interruptedTeamRuns: () => invoke<string[]>("interrupted_team_runs"),
   /** End a cut-off run without resuming: its work so far stays on its branch. */
   endTeamRun: (conversation: string) => invoke<void>("end_team_run", { conversation }),
+  /** The shared board of the chat's latest team run. */
+  teamBoard: (conversation: string) => invoke<BoardEntry[]>("team_board", { conversation }),
 
   approvalRules: () => invoke<ApprovalRules>("approval_rules"),
 

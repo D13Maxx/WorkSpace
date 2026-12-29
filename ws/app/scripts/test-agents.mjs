@@ -121,6 +121,14 @@ const asked = teamChat(
 );
 assert.deepEqual(asked.slice(1).map((m) => [m.from, m.to]), [["Lead", "You"], ["You", "Lead"], ["You", "everyone"]]);
 
+// A board write shows in the chat under the key it set.
+const wrote = teamChat(
+  [line("1", "brief", "lead", "a", "worker", "do a"), line("2", "board", "worker", "a", "api/parser", "parse(s) -> Ast")],
+  [],
+  two,
+);
+assert.deepEqual(wrote.slice(1).map((m) => [m.what, m.from, m.to, m.text]), [["board", "worker 1", "api/parser", "parse(s) -> Ast"]]);
+
 
 // The board: one row per worker name, from its latest task.
 {

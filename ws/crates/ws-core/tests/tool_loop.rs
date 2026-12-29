@@ -1628,6 +1628,69 @@ async fn a_team_role_remembers_its_earlier_task_in_the_run() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_team_shares_a_board_and_a_stale_write_is_refused() {
+    let h = harness_with(Vec::new(), worker_agents());
+    h.orch
+        .set_worker_model(Some(ModelRef::new("fake", "fake-2")));
+    let lead = |s| h.backend.script_for("fake-1", s);
+    let worker = |s| h.backend.script_for("fake-2", s);
+    let write = |id: &str, value: &str, version: i64| {
+        Scripted::calls(
+            id,
+            "board_write",
+            &serde_json::json!({"key": "api", "value": value, "version": version}).to_string(),
+        )
+    };
+    lead(write("b1", "parse(s)", 0));
+    lead(dispatch("d1", "implementer"));
+    lead(Scripted::calls("w1", "wait_for_team", "{}"));
+    lead(Scripted::Text(vec!["done".to_owned()]));
+    worker(Scripted::calls("r1", "board_read", "{}"));
+    worker(write("b2", "parse(s, opts)", 0));
+    worker(write("b3", "parse(s, opts)", 1));
+    worker(Scripted::Text(vec!["changed the api".to_owned()]));
+    let conv = h.conversation();
+    let events = run_team(&h, conv).await;
+
+    let (lead, worker) = (to_model(&h, "fake-1"), to_model(&h, "fake-2"));
+    let offered = |r: &ws_context::BackendRequest| {
+        r.tools.iter().any(|t| t.name == "board_read")
+            && r.tools.iter().any(|t| t.name == "board_write")
+    };
+    assert!(offered(&lead[0]) && offered(&worker[0]));
+    assert!(heard(&lead[1], "api is now at version 1"));
+    assert!(heard(&worker[1], "api (version 1, by lead): parse(s)"));
+    assert!(
+        heard(&worker[2], "changed since you read it"),
+        "a write from the wrong version is refused"
+    );
+    assert!(heard(&worker[3], "api is now at version 2"));
+
+    let writes: Vec<(String, String)> = events
+        .iter()
+        .filter_map(|e| match e {
+            TurnEvent::Team { post, .. } if post.what == ws_context::TeamWhat::Board => {
+                Some((post.from.clone(), post.text.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            ("lead".to_owned(), "parse(s)".to_owned()),
+            ("implementer".to_owned(), "parse(s, opts)".to_owned())
+        ],
+        "each write shows in the team chat; the refused one does not"
+    );
+    assert_eq!(
+        h.store.lock().unwrap().team_board(conv).unwrap()[0].value,
+        "parse(s, opts)",
+        "the board outlasts the run, for the user to read"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_role_runs_as_two_copies_at_most() {
     let h = harness_with(Vec::new(), worker_agents());
     h.orch

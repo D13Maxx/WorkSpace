@@ -173,6 +173,7 @@ export function teamChat(saved: TeamLine[], live: TeamLine[], workers: Worker[])
   const target = (to: string | null, what: TeamLine["what"]) => {
     if (what === "question") return "You";
     if (what === "answer") return "Lead";
+    if (what === "board") return to ?? "";
     if (to === null) return "everyone";
     if (to === "lead") return "Lead";
     for (const [dispatch, label] of labels) if (to.includes(dispatch)) return label;

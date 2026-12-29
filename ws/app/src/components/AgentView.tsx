@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { board, workerLabels, type BoardStatus, type TeamItem, type Worker, type WorkerStatus } from "../agents";
-import { api, ask, type ChangedFile, type WorkerCopy } from "../api";
+import { api, ask, type BoardEntry, type ChangedFile, type WorkerCopy } from "../api";
 import { Step } from "./HelperPanel";
 import { ToolArgs } from "./ToolArgs";
 
@@ -50,6 +50,7 @@ export function AgentView({
   workers,
   busy,
   team,
+  board,
   questions,
   onReply,
   onNote,
@@ -61,6 +62,8 @@ export function AgentView({
   /** The team's turn is still running. */
   busy: boolean;
   team: TeamItem[];
+  /** The shared board of the chat's latest team run. */
+  board: BoardEntry[];
   /** The lead's questions waiting on the user. */
   questions: { callId: string; text: string }[];
   onReply: (callId: string, text: string) => void;
@@ -71,7 +74,7 @@ export function AgentView({
   onMerged: () => void;
   onClose: () => void;
 }) {
-  const [tab, setTab] = useState<"team" | "workers">("team");
+  const [tab, setTab] = useState<"team" | "board" | "workers">("team");
   const labels = workerLabels(workers);
   const openPane = (dispatch: string) => {
     setTab("workers");
@@ -87,6 +90,9 @@ export function AgentView({
         <span className="agent-tabs" role="tablist">
           <button role="tab" aria-selected={tab === "team"} className={tab === "team" ? "active" : ""} onClick={() => setTab("team")}>
             Team chat
+          </button>
+          <button role="tab" aria-selected={tab === "board"} className={tab === "board" ? "active" : ""} onClick={() => setTab("board")}>
+            Board{board.length ? ` (${board.length})` : ""}
           </button>
           <button
             role="tab"
@@ -111,6 +117,8 @@ export function AgentView({
         <div className="empty">
           <p>No agents yet. When the chat hands work to helpers, each one shows here as it runs.</p>
         </div>
+      ) : tab === "board" ? (
+        <SharedBoard entries={board} />
       ) : tab === "team" ? (
         <TeamChat
           items={team}
@@ -140,7 +148,35 @@ const WHAT: Record<TeamItem["what"], string> = {
   failed: "failed",
   question: "question",
   answer: "answer",
+  board: "board",
 };
+
+/** What the team agreed on: each key's latest value, who set it, and how often it changed. */
+function SharedBoard({ entries }: { entries: BoardEntry[] }) {
+  if (entries.length === 0)
+    return (
+      <div className="empty">
+        <p>The board is empty. Decisions, interfaces and file owners the team settles on show here.</p>
+      </div>
+    );
+  return (
+    <dl className="shared-board" aria-label="Shared board">
+      {entries.map((e) => (
+        <div key={e.key} className="board-entry">
+          <dt>
+            <code>{e.key}</code>
+            <span className="muted">
+              {e.author === "lead" ? "Lead" : e.author} · version {e.version}
+            </span>
+          </dt>
+          <dd>
+            <TeamText text={e.value} />
+          </dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
 
 /** What the team said, in order, following new lines unless the user scrolled up. */
 function TeamChat({

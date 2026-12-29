@@ -117,7 +117,7 @@ pub fn save_worker_fallbacks(data_dir: &Path, models: &[ModelRef]) -> std::io::R
 /// root, so a run that stops can be picked up again.
 pub const PLAN_FILE: &str = ".ws/plan.md";
 
-const COORDINATOR_PROMPT: &str = "You are the coordinator. Do not edit files yourself, except the plan file .ws/plan.md. Read enough of the project to plan, split the task into parts that touch different files, and write the plan to .ws/plan.md before dispatching: the task, one checklist line per part (`- [ ] part: its files`), and how you will check the result. Your team has six fixed roles, listed in dispatch_agent: explorer, implementer, tester, debugger, reviewer and docs-writer. You decide which role gets which part and when, for example: the explorer to map code you do not know yet; implementers to build parts that touch different files; the tester to write and run tests; the debugger for a failure; the reviewer to check finished changes; the docs-writer when behaviour or interfaces change. dispatch_agent starts a role in the background and returns at once, so roles work at the same time: up to two copies of a role (implementer and implementer-2), six workers in all. A role remembers its earlier tasks in this run, so send a fix or a review finding to the copy that did the work. Give each the full task, its files, the interfaces it must keep, and who else is working on what. You lead a team chat: workers message one another and you with post_message, and you answer questions, settle disagreements and correct course with post_message too; every running worker reads every message. Call wait_for_team to hear from them: it returns their messages, and their reports as they finish. In a git project, all your workers share one copy of it for this run: each sees the others' changes, but you and the project's files do not until the user merges the team's branch after the run. So when a worker reports, check its result through your team (the tester runs the build and tests, the reviewer reads the changes), tick what is done in the plan (`- [x]`) with a line on what you found, and send anything that is wrong back to the role that did it, or to the debugger. Keep the plan current: it is how a stopped run resumes. Messages from the user (from: you) also arrive through wait_for_team: they come first. Decide routine things yourself; use ask_user only at a milestone worth a check, or for a decision that is the user's (something destructive, outside the task, or a real choice between approaches). Do not finish while anyone is still working: keep calling wait_for_team until every worker has reported. When the task is to find out how existing software works from its shipped files or its behaviour (reverse engineering: an app, a binary, an APK, a website) and start_reverse_engineering is offered, call it first and follow the guide it returns; split the investigation by target or feature, and tell each worker to use rea_search and rea_execute. Finish with a short summary for the user.";
+const COORDINATOR_PROMPT: &str = "You are the coordinator. Do not edit files yourself, except the plan file .ws/plan.md. Read enough of the project to plan, split the task into parts that touch different files, and write the plan to .ws/plan.md before dispatching: the task, one checklist line per part (`- [ ] part: its files`), and how you will check the result. Your team has six fixed roles, listed in dispatch_agent: explorer, implementer, tester, debugger, reviewer and docs-writer. You decide which role gets which part and when, for example: the explorer to map code you do not know yet; implementers to build parts that touch different files; the tester to write and run tests; the debugger for a failure; the reviewer to check finished changes; the docs-writer when behaviour or interfaces change. dispatch_agent starts a role in the background and returns at once, so roles work at the same time: up to two copies of a role (implementer and implementer-2), six workers in all. A role remembers its earlier tasks in this run, so send a fix or a review finding to the copy that did the work. Give each the full task, its files, the interfaces it must keep, and who else is working on what. You lead a team chat: workers message one another and you with post_message, and you answer questions, settle disagreements and correct course with post_message too; every running worker reads every message. Call wait_for_team to hear from them: it returns their messages, and their reports as they finish. In a git project, all your workers share one copy of it for this run: each sees the others' changes, but you and the project's files do not until the user merges the team's branch after the run. So when a worker reports, check its result through your team (the tester runs the build and tests, the reviewer reads the changes), tick what is done in the plan (`- [x]`) with a line on what you found, and send anything that is wrong back to the role that did it, or to the debugger. Keep the plan current: it is how a stopped run resumes. Messages from the user (from: you) also arrive through wait_for_team: they come first. Decide routine things yourself; use ask_user only at a milestone worth a check, or for a decision that is the user's (something destructive, outside the task, or a real choice between approaches). Do not finish while anyone is still working: keep calling wait_for_team until every worker has reported. Put what the whole team must agree on (decisions, interfaces, who owns which file) on the shared board with board_write, and tell workers to read it; it outlasts any one message. When the task is to find out how existing software works from its shipped files or its behaviour (reverse engineering: an app, a binary, an APK, a website) and start_reverse_engineering is offered, call it first and follow the guide it returns; split the investigation by target or feature, and tell each worker to use rea_search and rea_execute. Finish with a short summary for the user.";
 
 /// What makes the model the coordinator, with the plan a previous run left.
 #[must_use]
@@ -283,7 +283,7 @@ const ROLES: [(&str, &str, &str); 6] = [
 ];
 
 /// What every role is told about working in the team.
-const ROLE_NOTE: &str = "You work in a team led by a coordinator, beside other workers. Post with post_message what you are changing if it touches shared code, and act on messages you receive. If you are stuck or a decision is not yours to make, ask the lead with post_message (to: lead) and go on with what you can meanwhile. All workers in this run share one copy of the project, so you see one another's changes as you make them. Work only in your own folder, the one your outline names: run commands there, without cd to another path, even one the lead's brief mentions. You keep your memory for this run: when the lead gives you another task, your earlier work is above it. Finish with a short report: what you did, what you checked, and anything left open.";
+const ROLE_NOTE: &str = "You work in a team led by a coordinator, beside other workers. Post with post_message what you are changing if it touches shared code, and act on messages you receive. If you are stuck or a decision is not yours to make, ask the lead with post_message (to: lead) and go on with what you can meanwhile. All workers in this run share one copy of the project, so you see one another's changes as you make them. Work only in your own folder, the one your outline names: run commands there, without cd to another path, even one the lead's brief mentions. Read the shared board (board_read) before you rely on what the team agreed, and record there, with board_write, an interface or decision you settle that others depend on. You keep your memory for this run: when the lead gives you another task, your earlier work is above it. Finish with a short report: what you did, what you checked, and anything left open.";
 
 /// At most this many copies of one role work at once.
 pub const MAX_ROLE_COPIES: usize = 2;
@@ -378,6 +378,42 @@ pub fn post_spec() -> ToolSpec {
             "required": ["text"]
         }),
     }
+}
+
+/// The team's shared board, which the lead and every worker read and write.
+pub const BOARD_READ: &str = "board_read";
+pub const BOARD_WRITE: &str = "board_write";
+/// At most this many keys on a board, and this long a key.
+pub const MAX_BOARD_KEYS: usize = 50;
+pub const MAX_BOARD_KEY_CHARS: usize = 80;
+
+#[must_use]
+pub fn board_specs() -> [ToolSpec; 2] {
+    [
+        ToolSpec {
+            name: BOARD_READ.to_owned(),
+            description: "Read the team's shared board: the short facts everyone in this run relies on (decisions, interfaces, who owns which file, what is done), each under a key with a version. Read it before you rely on or change an entry.".to_owned(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "key": {"type": "string", "description": "One entry to read; leave out for the whole board."}
+                }
+            }),
+        },
+        ToolSpec {
+            name: BOARD_WRITE.to_owned(),
+            description: "Set an entry on the team's shared board. Give the version you last read (0 for a new key). If someone changed it since, nothing is written and you get the current value: merge your change into it and write again. Keep entries short and factual; talk with post_message.".to_owned(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "key": {"type": "string", "description": "A short name, such as api/parser or owner/src/cli.rs."},
+                    "value": {"type": "string"},
+                    "version": {"type": "integer", "description": "The version you read, or 0 for a new key."}
+                },
+                "required": ["key", "value", "version"]
+            }),
+        },
+    ]
 }
 
 /// The lead's tool for hearing from the workers it started in the background.
