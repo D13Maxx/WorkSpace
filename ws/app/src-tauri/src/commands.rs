@@ -1124,6 +1124,36 @@ pub fn end_team_run(state: State<'_, AppState>, conversation: String) -> CmdResu
     state.orchestrator.end_team_run(conv).map_err(err)
 }
 
+/// One entry on a team's shared board.
+#[derive(Debug, Serialize)]
+pub struct BoardEntryDto {
+    pub key: String,
+    pub value: String,
+    pub version: i64,
+    pub author: String,
+}
+
+/// The shared board of the chat's latest team run, by key.
+#[tauri::command]
+pub fn team_board(
+    state: State<'_, AppState>,
+    conversation: String,
+) -> CmdResult<Vec<BoardEntryDto>> {
+    let id = conv_id(&conversation)?;
+    let store = state.store.lock().map_err(|_| "store unavailable")?;
+    Ok(store
+        .team_board(id)
+        .map_err(err)?
+        .into_iter()
+        .map(|e| BoardEntryDto {
+            key: e.key,
+            value: e.value,
+            version: e.version,
+            author: e.author,
+        })
+        .collect())
+}
+
 /// Tell the team working in a chat something, mid-run. Returns the team
 /// chat line, saved, so the window shows it at once.
 #[tauri::command]

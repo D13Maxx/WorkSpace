@@ -81,6 +81,7 @@ import {
   type Tunable,
   type Wire,
 } from "../blueprint/model";
+import { I, Icon } from "./icons";
 
 /** Where a blueprint file is: `path` inside the folder `root`. */
 export interface BlueprintPath {
@@ -757,7 +758,8 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
         disabled={!bp}
         title="Simulate traffic through the blueprint to find bugs, bottlenecks and deployment risks"
       >
-        {running ? "■ Stop" : "▶ Run"}
+        <Icon d={running ? I.stop : I.play} />
+        {running ? "Stop" : "Run"}
       </button>
       <button
         onClick={() => void runSandbox()}
@@ -1008,10 +1010,10 @@ function Palette({
                   })
                 }
               >
-                <span aria-hidden="true">{open ? "▾" : "▸"}</span> {cat} <span className="muted">{list.length}</span>
+                <span aria-hidden="true"><Icon d={open ? I.chevronDown : I.chevronRight} /></span> {cat} <span className="muted">{list.length}</span>
               </button>
               <button className="icon-button" onClick={() => setRenaming(k)} aria-label={`Rename the ${cat} category`} title="Rename this category">
-                ✎
+                <Icon d={I.pencil} />
               </button>
             </div>
           )}
@@ -1026,15 +1028,15 @@ function Palette({
     stored.has(t.value.id) ? (
       <>
         <button className="icon-button" onClick={() => onEdit(t)} aria-label={`Edit ${t.value.name}`} title="Edit (every blueprint using it gets the change)">
-          ✎
+          <Icon d={I.pencil} />
         </button>
         <button className="icon-button" onClick={() => onRemove(t)} aria-label={`Remove ${t.value.name} from the inventory`} title="Remove from the inventory">
-          🗑
+          <Icon d={I.trash} />
         </button>
       </>
     ) : (
       <button className="icon-button" onClick={() => onStore(t)} aria-label={`Keep ${t.value.name} in the inventory`} title="Only in this blueprint: keep it in the inventory for every blueprint">
-        ⤓
+        <Icon d={I.download} />
       </button>
     );
   const item = (t: PartType, custom: boolean) => (
@@ -1099,7 +1101,7 @@ function Palette({
       <div className="bp-inventory-head">
         <h3>Inventory</h3>
         <button className="icon-button" onClick={onClose} aria-label="Close the inventory" title="Close (Esc)">
-          ✕
+          <Icon d={I.close} />
         </button>
       </div>
       <input
@@ -1216,7 +1218,7 @@ function Details({
 }) {
   const close = (
     <button className="icon-button bp-close" onClick={onClose} aria-label="Close details">
-      ✕
+      <Icon d={I.close} />
     </button>
   );
   const setPart = (id: string, f: (p: Part) => Part) => change((b) => ({ ...b, parts: b.parts.map((p) => (p.id === id ? f(p) : p)) }));
@@ -1490,7 +1492,7 @@ function ContractEditor({ legend, contract, onChange }: { legend: string; contra
         <div key={i} className="bp-op">
           <input value={o.name} onChange={(e) => editOp(i, { name: e.target.value })} placeholder="createOrder" aria-label="Operation name" />
           <button type="button" className="icon-button" onClick={() => onChange({ ...c, operations: c.operations.filter((_, j) => j !== i) })} aria-label={`Remove ${o.name || "this operation"}`}>
-            ✕
+            <Icon d={I.close} />
           </button>
           <input value={o.takes} onChange={(e) => editOp(i, { takes: e.target.value })} placeholder="takes: items, customerId" aria-label="What it takes" />
           <input value={o.returns} onChange={(e) => editOp(i, { returns: e.target.value })} placeholder="returns: orderId" aria-label="What it returns" />
@@ -1708,7 +1710,7 @@ function PortsEditor({ bp, ports, onChange }: { bp: Blueprint; ports: Port[]; on
             ))}
           </select>
           <button type="button" className="icon-button" onClick={() => onChange(ports.filter((_, j) => j !== i))} aria-label={`Remove port ${p.name}`}>
-            ✕
+            <Icon d={I.close} />
           </button>
         </div>
       ))}
@@ -1742,7 +1744,7 @@ function SettingsEditor({ settings, onChange }: { settings: Setting[]; onChange:
             />
           )}
           <button type="button" className="icon-button" onClick={() => onChange(settings.filter((_, j) => j !== i))} aria-label={`Remove setting ${s.label}`}>
-            ✕
+            <Icon d={I.close} />
           </button>
         </div>
       ))}
@@ -1820,7 +1822,7 @@ function TypeEditor({
             {t.isNew ? "New" : "Edit"} {t.kind}
           </h2>
           <button type="button" onClick={onClose} aria-label="Close">
-            ✕
+            <Icon d={I.close} />
           </button>
         </header>
         <Builder

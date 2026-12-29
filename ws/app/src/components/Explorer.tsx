@@ -5,6 +5,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, pickFile, pickFolder, type FileEntry } from "../api";
 import { opensHere } from "./FileViewer";
+import { I, Icon } from "./icons";
 
 export interface OpenFile {
   root: string;
@@ -91,11 +92,7 @@ function NewMenu({ items }: { items: { label: string; icon: string; run: () => v
   );
 }
 
-export const Icon = ({ d }: { d: string }) => (
-  <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
-    <path d={d} fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
-  </svg>
-);
+export { Icon };
 const FOLDER = "M1.5 3.5h4l1.5 1.5h7.5v8h-13z";
 const PLUS = "M8 3v10M3 8h10";
 const FILE = "M3.5 1.5h6l3 3v10h-9zM9.5 1.5v3h3";
@@ -222,7 +219,7 @@ function Folder({
               title={e.path}
             >
               <span className="tree-icon" aria-hidden="true">
-                {e.is_dir ? (isOpen(e.path) ? "▾" : "▸") : " "}
+                {e.is_dir && <Icon d={isOpen(e.path) ? I.chevronDown : I.chevronRight} />}
               </span>
               {e.name}
             </button>
@@ -566,7 +563,7 @@ export function Explorer({
                 title={root}
               >
                 <span className="tree-icon" aria-hidden="true">
-                  {collapsed[root] ? "▸" : "▾"}
+                  <Icon d={collapsed[root] ? I.chevronRight : I.chevronDown} />
                 </span>
                 {baseName(root)}
               </button>
@@ -576,7 +573,7 @@ export function Explorer({
                 title={`Close ${baseName(root)}`}
                 aria-label={`Close ${baseName(root)}`}
               >
-                ✕
+                <Icon d={I.close} />
               </button>
             </div>
             {!collapsed[root] && (

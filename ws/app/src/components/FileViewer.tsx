@@ -11,6 +11,7 @@ import { MarkdownPreview } from "./MarkdownPreview";
 import { fileUri, languageServer } from "../lsp";
 import { breakpointGutter } from "../breakpoints";
 import { gitChanged, gitExtensions } from "../git";
+import { I, Icon } from "./icons";
 
 /** Files the debugger can run. */
 export const DEBUGGABLE = new Set(["c", "cpp", "cc", "cxx", "rs", "py"]);
@@ -105,7 +106,7 @@ function Header({ path, children, onClose }: { path: string; children?: React.Re
       <span className="actions">
         {children}
         <button onClick={onClose} aria-label="Close file">
-          ✕
+          <Icon d={I.close} />
         </button>
       </span>
     </header>
@@ -287,13 +288,12 @@ function TextFile({ project, path, version, onClose, onRun, onDebug, ext, line, 
         )}
         {RUNNABLE.has(ext) && (
           <button
-            className="primary"
             title={ext === "tex" ? "Save and build the PDF" : "Save, compile and run"}
             onClick={async () => {
               if (!dirtyRef.current || (await save())) onRun(path);
             }}
           >
-            {ext === "tex" ? "Build PDF" : "Run"}
+            <Icon d={I.play} /> {ext === "tex" ? "Build PDF" : "Run"}
           </button>
         )}
         {debuggable && (

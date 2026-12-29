@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import type { ContextView } from "../api";
+import { I, Icon } from "./icons";
 
 interface Props {
   view: ContextView | null;
@@ -20,7 +21,7 @@ export function Inspector({ view, onClose }: Props) {
       <header>
         <h2>What this model saw</h2>
         <button onClick={onClose} aria-label="Close inspector">
-          ✕
+          <Icon d={I.close} />
         </button>
       </header>
 

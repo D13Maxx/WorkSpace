@@ -15,6 +15,7 @@ import { LocalModelSection } from "./LocalModel";
 import { Languages } from "./Languages";
 import { McpSection, SkillsSection } from "./Addons";
 import { setVimEnabled, vimEnabled } from "../vim";
+import { I, Icon } from "./icons";
 
 interface Props {
   onClose: () => void;
@@ -519,13 +520,13 @@ function FallbackList({
               <li key={modelKey(m)}>
                 <span>{name(m)}</span>
                 <button onClick={() => move(i, -1)} disabled={i === 0} aria-label={`Move ${modelKey(m)} up`}>
-                  ↑
+                  <Icon d={I.chevronUp} />
                 </button>
                 <button onClick={() => move(i, 1)} disabled={i === list.length - 1} aria-label={`Move ${modelKey(m)} down`}>
-                  ↓
+                  <Icon d={I.chevronDown} />
                 </button>
                 <button onClick={() => onChange(list.filter((_, j) => j !== i))} aria-label={`Remove ${modelKey(m)}`}>
-                  ✕
+                  <Icon d={I.close} />
                 </button>
               </li>
             ))}
@@ -896,7 +897,7 @@ export function Settings({ onClose, models, onModelsChanged }: Props) {
         )}
         <span className="activity-spacer" />
         <button onClick={onClose} aria-label="Close settings" title="Close (Esc)">
-          ✕
+          <Icon d={I.close} />
         </button>
       </header>
       <div className="settings-body">

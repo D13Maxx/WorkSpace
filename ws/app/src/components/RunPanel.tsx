@@ -9,6 +9,7 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { api, type RunEvent } from "../api";
+import { I, Icon } from "./icons";
 
 export type RunTask =
   | { kind: "file"; root: string; path: string }
@@ -168,7 +169,7 @@ export function RunPanel({ task, runKey, onExit, onInstall, onClose }: Props) {
             }}
             aria-label="Close output"
           >
-            ✕
+            <Icon d={I.close} />
           </button>
         </span>
       </header>

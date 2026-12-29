@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { ask, type ConversationSummary } from "../api";
+import { I, Icon } from "./icons";
 
 interface Props {
   conversations: ConversationSummary[];
@@ -23,7 +24,7 @@ export function Sidebar(props: Props) {
           New conversation
         </button>
         <input
-          placeholder="Search…"
+          placeholder="Search chats"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           aria-label="Search conversations"
@@ -45,7 +46,7 @@ export function Sidebar(props: Props) {
                   if (next) props.onRename(c.id, next);
                 }}
               >
-                ✎
+                <Icon d={I.pencil} />
               </button>
               <button
                 title="Delete"
@@ -57,7 +58,7 @@ export function Sidebar(props: Props) {
                   }
                 }}
               >
-                ✕
+                <Icon d={I.close} />
               </button>
             </div>
           </li>

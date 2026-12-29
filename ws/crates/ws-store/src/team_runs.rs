@@ -17,6 +17,16 @@ pub struct TeamNote {
     pub text: String,
 }
 
+/// One entry on a run's shared board.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardEntry {
+    pub key: String,
+    pub value: String,
+    /// 1 when first written, one more with each write.
+    pub version: i64,
+    pub author: String,
+}
+
 /// Everything kept of a run.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TeamRun {
@@ -28,15 +38,23 @@ pub struct TeamRun {
 }
 
 impl Store {
-    /// Note that `conv`'s team run has started; a run already kept stays as it is.
+    /// Note that `conv`'s team run has started; a run already kept (one
+    /// resuming) stays as it is. A new run starts with an empty board.
     ///
     /// # Errors
     /// Fails on any database error.
     pub fn start_team_run(&self, conv: ConvId) -> Result<()> {
-        self.connection().execute(
+        let c = self.connection();
+        let new = c.execute(
             "INSERT OR IGNORE INTO team_runs (conversation_id, started_at) VALUES (?1, ?2)",
             params![conv.to_string(), Utc::now()],
-        )?;
+        )? == 1;
+        if new {
+            c.execute(
+                "DELETE FROM team_board WHERE conversation_id = ?1",
+                params![conv.to_string()],
+            )?;
+        }
         Ok(())
     }
 
@@ -135,6 +153,63 @@ impl Store {
         ids.iter()
             .map(|s| ConvId::from_str(s).map_err(|_| StoreError::BadId(s.clone())))
             .collect()
+    }
+
+    /// The run's shared board, by key.
+    ///
+    /// # Errors
+    /// Fails on any database error.
+    pub fn team_board(&self, conv: ConvId) -> Result<Vec<BoardEntry>> {
+        Ok(self
+            .connection()
+            .prepare(
+                "SELECT key, value, version, author FROM team_board WHERE conversation_id = ?1 ORDER BY key",
+            )?
+            .query_map(params![conv.to_string()], |r| {
+                Ok(BoardEntry {
+                    key: r.get(0)?,
+                    value: r.get(1)?,
+                    version: r.get(2)?,
+                    author: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Set `key` on the run's board if it is still at `version` (0: not on
+    /// the board yet). Returns the new version, or `None` if someone changed
+    /// it since: nothing is written then.
+    ///
+    /// # Errors
+    /// Fails on any database error, as when the run was not started.
+    pub fn write_team_board(
+        &self,
+        conv: ConvId,
+        key: &str,
+        value: &str,
+        author: &str,
+        version: i64,
+    ) -> Result<Option<i64>> {
+        let c = self.connection();
+        let id = conv.to_string();
+        // One connection behind the caller's lock: nothing writes between the two.
+        let current: i64 = c
+            .query_row(
+                "SELECT version FROM team_board WHERE conversation_id = ?1 AND key = ?2",
+                params![id, key],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        if current != version {
+            return Ok(None);
+        }
+        c.execute(
+            "INSERT INTO team_board (conversation_id, key, value, version, author) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(conversation_id, key) DO UPDATE SET value = excluded.value, version = excluded.version, author = excluded.author",
+            params![id, key, value, version + 1, author],
+        )?;
+        Ok(Some(version + 1))
     }
 
     /// Forget `conv`'s run: its chat and memories go with it.
@@ -238,10 +313,65 @@ mod tests {
     }
 
     #[test]
+    fn a_board_write_needs_the_version_it_read_and_the_board_lasts_until_the_next_run() {
+        let (store, conv) = store_with_conv();
+        store.start_team_run(conv).unwrap();
+        assert_eq!(
+            store
+                .write_team_board(conv, "api", "parse(s) -> Ast", "explorer", 0)
+                .unwrap(),
+            Some(1)
+        );
+        // Written as new again, or from a version that is gone: refused.
+        assert_eq!(
+            store
+                .write_team_board(conv, "api", "other", "tester", 0)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .write_team_board(conv, "api", "parse(s, opts) -> Ast", "implementer", 1)
+                .unwrap(),
+            Some(2)
+        );
+        assert_eq!(
+            store
+                .write_team_board(conv, "api", "stale", "tester", 1)
+                .unwrap(),
+            None
+        );
+        store
+            .write_team_board(conv, "owner", "implementer: src/parse.rs", "lead", 0)
+            .unwrap();
+
+        let board = store.team_board(conv).unwrap();
+        assert_eq!(
+            board[0],
+            BoardEntry {
+                key: "api".to_owned(),
+                value: "parse(s, opts) -> Ast".to_owned(),
+                version: 2,
+                author: "implementer".to_owned(),
+            }
+        );
+        assert_eq!(board.len(), 2);
+
+        // A resume keeps it, the run ending too; the next run starts afresh.
+        store.start_team_run(conv).unwrap();
+        store.end_team_run(conv).unwrap();
+        assert_eq!(store.team_board(conv).unwrap().len(), 2);
+        store.start_team_run(conv).unwrap();
+        assert!(store.team_board(conv).unwrap().is_empty());
+    }
+
+    #[test]
     fn deleting_the_chat_deletes_its_run() {
         let (store, conv) = store_with_conv();
         store.start_team_run(conv).unwrap();
+        store.write_team_board(conv, "k", "v", "lead", 0).unwrap();
         store.delete_conversation(conv).unwrap();
         assert!(store.team_runs().unwrap().is_empty());
+        assert!(store.team_board(conv).unwrap().is_empty());
     }
 }

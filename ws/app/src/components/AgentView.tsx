@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { board, workerLabels, type BoardStatus, type TeamItem, type Worker, type WorkerStatus } from "../agents";
-import { api, ask, type ChangedFile, type WorkerCopy } from "../api";
+import { api, ask, type BoardEntry, type ChangedFile, type WorkerCopy } from "../api";
 import { Step } from "./HelperPanel";
 import { ToolArgs } from "./ToolArgs";
+import { I, Icon } from "./icons";
 
 const LABEL: Record<WorkerStatus, string> = {
   working: "Working",
@@ -11,6 +12,18 @@ const LABEL: Record<WorkerStatus, string> = {
   done: "Done",
   failed: "Failed",
   stopped: "Stopped",
+};
+
+/** Each state's status dot: red while working or waiting on you. */
+const DOT: Record<WorkerStatus | BoardStatus, string> = {
+  working: "working",
+  retrying: "working",
+  "needs-you": "blocked",
+  blocked: "blocked",
+  idle: "off",
+  done: "ok",
+  failed: "failed",
+  stopped: "off",
 };
 
 const BOARD: Record<BoardStatus, string> = {
@@ -32,6 +45,7 @@ function Board({ workers, busy, onOpen }: { workers: Worker[]; busy: boolean; on
             {r.agent}
           </button>
           <span className={`agent-status board-${r.status}`} title={r.why || undefined}>
+            <span className={`dot ${DOT[r.status]}`} />
             {BOARD[r.status]}
           </span>
           {r.why && <span className="muted board-why">{r.why}</span>}
@@ -50,6 +64,7 @@ export function AgentView({
   workers,
   busy,
   team,
+  board,
   questions,
   onReply,
   onNote,
@@ -61,6 +76,8 @@ export function AgentView({
   /** The team's turn is still running. */
   busy: boolean;
   team: TeamItem[];
+  /** The shared board of the chat's latest team run. */
+  board: BoardEntry[];
   /** The lead's questions waiting on the user. */
   questions: { callId: string; text: string }[];
   onReply: (callId: string, text: string) => void;
@@ -71,7 +88,7 @@ export function AgentView({
   onMerged: () => void;
   onClose: () => void;
 }) {
-  const [tab, setTab] = useState<"team" | "workers">("team");
+  const [tab, setTab] = useState<"team" | "board" | "workers">("team");
   const labels = workerLabels(workers);
   const openPane = (dispatch: string) => {
     setTab("workers");
@@ -88,6 +105,9 @@ export function AgentView({
           <button role="tab" aria-selected={tab === "team"} className={tab === "team" ? "active" : ""} onClick={() => setTab("team")}>
             Team chat
           </button>
+          <button role="tab" aria-selected={tab === "board"} className={tab === "board" ? "active" : ""} onClick={() => setTab("board")}>
+            Board{board.length ? ` (${board.length})` : ""}
+          </button>
           <button
             role="tab"
             aria-selected={tab === "workers"}
@@ -102,7 +122,7 @@ export function AgentView({
         </span>
         <span className="group-actions">
           <button onClick={onClose} title="Back to the editor" aria-label="Close agents">
-            ✕
+            <Icon d={I.close} />
           </button>
         </span>
       </div>
@@ -111,6 +131,8 @@ export function AgentView({
         <div className="empty">
           <p>No agents yet. When the chat hands work to helpers, each one shows here as it runs.</p>
         </div>
+      ) : tab === "board" ? (
+        <SharedBoard entries={board} />
       ) : tab === "team" ? (
         <TeamChat
           items={team}
@@ -140,7 +162,35 @@ const WHAT: Record<TeamItem["what"], string> = {
   failed: "failed",
   question: "question",
   answer: "answer",
+  board: "board",
 };
+
+/** What the team agreed on: each key's latest value, who set it, and how often it changed. */
+function SharedBoard({ entries }: { entries: BoardEntry[] }) {
+  if (entries.length === 0)
+    return (
+      <div className="empty">
+        <p>The board is empty. Decisions, interfaces and file owners the team settles on show here.</p>
+      </div>
+    );
+  return (
+    <dl className="shared-board" aria-label="Shared board">
+      {entries.map((e) => (
+        <div key={e.key} className="board-entry">
+          <dt>
+            <code>{e.key}</code>
+            <span className="muted">
+              {e.author === "lead" ? "Lead" : e.author} · version {e.version}
+            </span>
+          </dt>
+          <dd>
+            <TeamText text={e.value} />
+          </dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
 
 /** What the team said, in order, following new lines unless the user scrolled up. */
 function TeamChat({
@@ -282,7 +332,7 @@ function Say({ onNote }: { onNote: (text: string) => Promise<void> }) {
           }
         }}
         rows={1}
-        placeholder="Tell the team…"
+        placeholder="Tell the team"
         title="The lead reads it first, then every worker"
         aria-label="Tell the team"
       />
@@ -361,7 +411,10 @@ function Pane({
     <section id={`pane-${w.dispatch}`} className={`agent-pane ${w.status}`} aria-label={`${label}: ${LABEL[w.status]}`}>
       <header>
         <strong>{label}</strong>
-        <span className={`agent-status ${w.status}`}>{LABEL[w.status]}</span>
+        <span className={`agent-status ${w.status}`}>
+          <span className={`dot ${DOT[w.status]}`} />
+          {LABEL[w.status]}
+        </span>
         <span className="muted agent-meta">
           {w.model} · {w.steps} step{w.steps === 1 ? "" : "s"}
         </span>

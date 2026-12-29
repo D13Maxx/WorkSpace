@@ -70,6 +70,14 @@ command that was running, or a reply half written, is done again.
 - **Team chat.** The lead's briefs, the workers' notes, questions and reports
   appear in the chat as they happen. Every worker reads every note, so they
   can share what they found. You can write to the team while it works.
+- **Shared board.** What the whole team must agree on, such as a decision, an
+  interface or who owns which file, goes on a board the lead and every worker
+  read and write, each entry under a key. A write names the version it read,
+  so a worker can't overwrite a change it hasn't seen; it gets the newer
+  value to merge instead. The **Board** tab in the Agents view shows each
+  entry, who set it and its version, and every write shows in the team
+  chat. The board survives a restart and stays after the run, until the
+  chat's next team run starts a new one.
 - **Asked only when it matters.** When the lead needs a decision it asks you
   in the chat and waits for your answer; if Workspace is in the tray, its
   window comes back to ask.

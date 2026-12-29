@@ -181,7 +181,8 @@ pub struct TeamPost {
     pub from: String,
     /// The `dispatch_agent` call of the helper it is from, or for.
     pub dispatch: String,
-    /// A helper's name or id, or `lead`; none means everyone.
+    /// A helper's name or id, or `lead`; none means everyone. For a board
+    /// write, the key it set.
     pub to: Option<String>,
     pub text: String,
 }
@@ -197,6 +198,8 @@ pub enum TeamWhat {
     Note,
     Report,
     Failed,
+    /// An entry set on the team's shared board: `to` is its key, `text` its value.
+    Board,
 }
 
 /// One thing a helper agent did, kept so the user can follow its work.

@@ -19,4 +19,4 @@ pub use encryption::open_data;
 pub use error::{Result, StoreError};
 pub use migrations::{latest_version, migrate};
 pub use store::{Draft, FileEdit, NewMessage, Store, StoredProfile, StoredProvider};
-pub use team_runs::{TeamNote, TeamRun};
+pub use team_runs::{BoardEntry, TeamNote, TeamRun};
