@@ -1691,6 +1691,50 @@ async fn the_team_shares_a_board_and_a_stale_write_is_refused() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_explorer_only_reads_even_when_it_tries_to_write() {
+    let h = harness_with(Vec::new(), worker_agents());
+    h.orch
+        .set_worker_model(Some(ModelRef::new("fake", "fake-2")));
+    let lead = |s| h.backend.script_for("fake-1", s);
+    let worker = |s| h.backend.script_for("fake-2", s);
+    lead(dispatch("d1", "explorer"));
+    lead(Scripted::calls("w1", "wait_for_team", "{}"));
+    lead(dispatch("d2", "implementer"));
+    lead(Scripted::calls("w2", "wait_for_team", "{}"));
+    lead(Scripted::Text(vec!["done".to_owned()]));
+    worker(Scripted::calls(
+        "x1",
+        "write_file",
+        r#"{"path":"notes.md","content":"my map"}"#,
+    ));
+    worker(Scripted::Text(vec!["mapped it".to_owned()]));
+    worker(Scripted::Text(vec!["built it".to_owned()]));
+    let conv = h.conversation();
+    run_team(&h, conv).await;
+
+    let worker = to_model(&h, "fake-2");
+    let offered =
+        |r: &ws_context::BackendRequest, name: &str| r.tools.iter().any(|t| t.name == name);
+    assert!(offered(&worker[0], "read_file") && offered(&worker[0], "board_write"));
+    assert!(
+        !offered(&worker[0], "write_file"),
+        "the explorer is not offered a writer"
+    );
+    assert!(
+        heard(&worker[1], "explorer only reads"),
+        "and is refused one it calls"
+    );
+    assert!(
+        h.tools.calls.lock().unwrap().is_empty(),
+        "nothing was written"
+    );
+    assert!(
+        offered(&worker[2], "write_file"),
+        "an implementer still writes"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_role_runs_as_two_copies_at_most() {
     let h = harness_with(Vec::new(), worker_agents());
     h.orch

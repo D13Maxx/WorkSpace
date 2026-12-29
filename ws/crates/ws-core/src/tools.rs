@@ -66,6 +66,12 @@ pub trait ToolHost: Send + Sync + std::fmt::Debug {
 
     async fn call(&self, name: &str, args: serde_json::Value) -> ToolOutput;
 
+    /// Whether the tool writes files, even where it runs without asking (in a
+    /// team's copy). Roles that only read never get it.
+    fn changes_files(&self, _name: &str) -> bool {
+        false
+    }
+
     /// The file a call will edit, if known, so it can be snapshotted for a
     /// diff and undo. Must stay inside the project: undo writes to it.
     fn file_for(&self, _name: &str, _args: &serde_json::Value) -> Option<std::path::PathBuf> {
@@ -172,6 +178,10 @@ impl ToolHost for ToolSet {
 
     fn file_for(&self, name: &str, args: &serde_json::Value) -> Option<std::path::PathBuf> {
         self.owner(name).and_then(|h| h.file_for(name, args))
+    }
+
+    fn changes_files(&self, name: &str) -> bool {
+        self.owner(name).is_some_and(|h| h.changes_files(name))
     }
 
     fn context(&self) -> Option<String> {
