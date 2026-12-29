@@ -14,7 +14,7 @@ const LABEL: Record<WorkerStatus, string> = {
   stopped: "Stopped",
 };
 
-/** Each state's status dot: brass while working or waiting on you. */
+/** Each state's status dot: red while working or waiting on you. */
 const DOT: Record<WorkerStatus | BoardStatus, string> = {
   working: "working",
   retrying: "working",

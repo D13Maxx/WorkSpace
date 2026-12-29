@@ -142,7 +142,7 @@ const fill = Prec.highest(
       ".cm-activeLineGutter": { backgroundColor: "transparent", color: "var(--text-2)" },
       "&.cm-focused .cm-cursor": { borderLeftColor: "var(--accent)" },
       ".cm-selectionBackground, &.cm-focused .cm-selectionBackground, ::selection": {
-        backgroundColor: "rgba(214, 167, 86, 0.22) !important",
+        backgroundColor: "rgba(224, 68, 76, 0.22) !important",
       },
     },
     { dark: true },
