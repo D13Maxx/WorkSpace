@@ -8,7 +8,8 @@ import { EditorView, basicSetup } from "codemirror";
 import { Compartment, EditorState, Prec, type Extension } from "@codemirror/state";
 import { keymap } from "@codemirror/view";
 import { indentWithTab } from "@codemirror/commands";
-import { StreamLanguage } from "@codemirror/language";
+import { HighlightStyle, StreamLanguage, syntaxHighlighting } from "@codemirror/language";
+import { tags as t } from "@lezer/highlight";
 import { cpp } from "@codemirror/lang-cpp";
 import { html } from "@codemirror/lang-html";
 import { java } from "@codemirror/lang-java";
@@ -78,7 +79,7 @@ const LEGACY: Record<string, StreamParser<unknown>> = {
   less,
   sass,
 } as Record<string, StreamParser<unknown>>;
-import { oneDark } from "@codemirror/theme-one-dark";
+import { oneDarkTheme } from "@codemirror/theme-one-dark";
 import { vim } from "@replit/codemirror-vim";
 import { onVimChange, setSaver, vimEnabled } from "../vim";
 
@@ -131,7 +132,31 @@ function language(ext: string): Extension {
   }
 }
 
-// One Dark's colours for the code, on the app's own graphite ground.
+// The code in the app's colours: red for the language's own words, bone for
+// what you define, parchment for strings, ash for comments. One Dark keeps the
+// editor's panels and search bar.
+const code = syntaxHighlighting(
+  HighlightStyle.define([
+    { tag: [t.keyword, t.controlKeyword, t.operatorKeyword, t.modifier, t.definitionKeyword, t.moduleKeyword], color: "#e0444c" },
+    { tag: [t.function(t.variableName), t.function(t.propertyName), t.function(t.definition(t.variableName))], color: "#ece2cf" },
+    { tag: [t.definition(t.variableName), t.definition(t.propertyName)], color: "#ece2cf" },
+    { tag: [t.typeName, t.className, t.namespace, t.self, t.attributeName], color: "#e89b9b" },
+    { tag: [t.string, t.special(t.string), t.regexp, t.character], color: "#c8b48a" },
+    { tag: [t.number, t.bool, t.atom, t.null, t.constant(t.variableName), t.unit], color: "#f2c3a8" },
+    { tag: [t.macroName, t.meta, t.annotation, t.processingInstruction], color: "#b86b6b" },
+    { tag: [t.tagName], color: "#e0444c" },
+    { tag: [t.variableName, t.propertyName, t.labelName], color: "#d6d6da" },
+    { tag: [t.operator, t.punctuation, t.bracket, t.separator, t.derefOperator], color: "#8d8d93" },
+    { tag: [t.comment, t.lineComment, t.blockComment, t.docComment], color: "#75757c" },
+    { tag: t.heading, color: "#ece2cf", fontWeight: "600" },
+    { tag: [t.link, t.url], color: "#e0444c", textDecoration: "underline" },
+    { tag: t.emphasis, fontStyle: "italic" },
+    { tag: t.strong, fontWeight: "600" },
+    { tag: t.strikethrough, textDecoration: "line-through" },
+    { tag: t.invalid, color: "#f0883e" },
+  ]),
+);
+
 const fill = Prec.highest(
   EditorView.theme(
     {
@@ -201,7 +226,8 @@ export function CodeEditor({ text, ext, viewRef, onChange, onSave, onDispose, li
           // Saving keeps a Windows file's CRLF line endings.
           text.includes("\r\n") ? EditorState.lineSeparator.of("\r\n") : [],
           language(ext),
-          oneDark,
+          oneDarkTheme,
+          code,
           fill,
           EditorView.updateListener.of((u) => {
             if (u.docChanged) handlers.current.onChange();
