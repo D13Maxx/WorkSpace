@@ -36,7 +36,7 @@ use ws_context::{
     ProviderOpaque, RenderedMessage, RenderedView, Role, StopReason, SummaryId, SummaryRequest,
     TeamPost, TeamWhat, ViewMode, ViewPlan, build_view, summary_prompt,
 };
-use ws_store::{BlobStore, Draft, FileEdit, NewMessage, Store};
+use ws_store::{BlobStore, Draft, FileEdit, NewMessage, Store, TeamNote};
 
 /// Result of asking one backend for its models.
 pub type ModelListResult =
@@ -366,7 +366,7 @@ impl Orchestrator {
             ));
         }
         let text: String = text.trim().chars().take(MAX_NOTE_CHARS).collect();
-        self.channel.post(
+        self.post_note(
             conv,
             Note {
                 from: USER.to_owned(),
@@ -640,10 +640,11 @@ impl Orchestrator {
         &self,
         target: &ModelRef,
         view: &ContextView,
-        rendered: RenderedView,
+        mut rendered: RenderedView,
         max_output: u32,
         team: bool,
     ) -> Result<BackendRequest> {
+        answer_open_calls(&mut rendered.messages);
         let mut blobs = BTreeMap::new();
         for part in rendered.messages.iter().flat_map(|m| &m.parts) {
             if let Part::Image { blob, mime, .. } = part {
@@ -945,6 +946,10 @@ impl Orchestrator {
         if let Ok(mut t) = self.team_convs.lock() {
             t.insert(conv);
         }
+        self.restore_team_run(conv);
+        if let Err(e) = self.with_store(|s| Ok(s.start_team_run(conv)?)) {
+            tracing::warn!(error = %e, "could not keep the team run; it will not resume after a restart");
+        }
         let lead = async {
             let result = self.turn_loop(conv, &events, &cancel, Some(&team)).await;
             team.close();
@@ -968,7 +973,119 @@ impl Orchestrator {
                 tracing::warn!(error = %e, folder = %copy.folder, "could not save the team's work");
             }
         }
+        if let Err(e) = self.with_store(|s| Ok(s.end_team_run(conv)?)) {
+            tracing::warn!(error = %e, "could not forget the finished team run");
+        }
         result
+    }
+
+    /// Chats whose team run was cut off when Workspace closed: kept, but
+    /// with no team working now.
+    #[must_use]
+    pub fn interrupted_team_runs(&self) -> Vec<ConvId> {
+        let working = self
+            .team_convs
+            .lock()
+            .map(|t| t.clone())
+            .unwrap_or_default();
+        self.with_store(|s| Ok(s.team_runs()?))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| !working.contains(c))
+            .collect()
+    }
+
+    /// End a run Workspace closed on without resuming it: its copy is saved
+    /// onto its branch, as a finished run's is, and the rest is forgotten.
+    ///
+    /// # Errors
+    /// A team is working in `conv` now, or the database fails.
+    pub fn end_team_run(&self, conv: ConvId) -> Result<()> {
+        if self.team_convs.lock().is_ok_and(|t| t.contains(&conv)) {
+            return Err(CoreError::ToolLoop("the team is still working".to_owned()));
+        }
+        let run = self.with_store(|s| Ok(s.load_team_run(conv)?))?;
+        if let Some((id, base)) = run.and_then(|r| r.copy) {
+            match self.tools.as_ref().and_then(|t| t.reopen(&id, &base)) {
+                Some(Ok(copy)) => {
+                    if let Err(e) = (copy.seal)("Workspace team run (stopped)") {
+                        tracing::warn!(error = %e, folder = %copy.folder, "could not save the team's work");
+                    }
+                }
+                Some(Err(e)) => tracing::warn!(error = %e, "could not reopen the team's copy"),
+                None => {}
+            }
+        }
+        self.with_store(|s| Ok(s.end_team_run(conv)?))
+    }
+
+    /// Put back what a run Workspace closed on had: its chat, each role's
+    /// memory and its copy of the project. Nothing when there is no such run.
+    fn restore_team_run(&self, conv: ConvId) {
+        let Ok(Some(run)) = self.with_store(|s| Ok(s.load_team_run(conv)?)) else {
+            return;
+        };
+        let notes = run
+            .notes
+            .into_iter()
+            .map(|n| Note {
+                from: n.sender,
+                to: n.recipient,
+                text: n.text,
+            })
+            .collect();
+        self.channel.restore(conv, notes);
+        if let Ok(mut m) = self.memories.lock() {
+            for (copy, json) in run.memories {
+                match memory_from_json(&json) {
+                    Some(messages) => {
+                        m.insert((conv, copy), messages);
+                    }
+                    None => tracing::warn!(
+                        copy,
+                        "a kept memory could not be read; that role starts afresh"
+                    ),
+                }
+            }
+        }
+        if let Some((id, base)) = run.copy {
+            match self.tools.as_ref().and_then(|t| t.reopen(&id, &base)) {
+                Some(Ok(copy)) => {
+                    if let Ok(mut c) = self.team_copies.lock() {
+                        c.insert(conv, Arc::new(copy));
+                    }
+                }
+                Some(Err(e)) => {
+                    tracing::warn!(error = %e, "could not reopen the team's copy; the run starts a new one")
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Post to the team chat and keep the line for a resume. False once the
+    /// sender has posted its share.
+    fn post_note(&self, conv: ConvId, note: Note) -> bool {
+        let kept = TeamNote {
+            sender: note.from.clone(),
+            recipient: note.to.clone(),
+            text: note.text.chars().take(MAX_NOTE_CHARS).collect(),
+        };
+        if !self.channel.post(conv, note) {
+            return false;
+        }
+        if let Err(e) = self.with_store(|s| Ok(s.add_team_note(conv, &kept)?)) {
+            tracing::warn!(error = %e, "could not keep a team chat line");
+        }
+        true
+    }
+
+    /// Keep what role copy `copy` has done so far, for a resume.
+    fn keep_memory(&self, conv: ConvId, copy: &str, messages: &[RenderedMessage]) {
+        let json = memory_to_json(messages);
+        if let Err(e) = self.with_store(|s| Ok(s.save_team_memory(conv, copy, &json)?)) {
+            tracing::warn!(error = %e, copy, "could not keep a role's memory");
+        }
     }
 
     /// Where a helper works: in a team run, the run's one copy, made for the
@@ -988,7 +1105,11 @@ impl Orchestrator {
         if let Some(copy) = copies.get(&conv) {
             return Some(Ok((copy.clone(), true)));
         }
-        Some(tools.isolate(&format!("team-{id}"))?.map(|i| {
+        let copy_id = format!("team-{id}");
+        Some(tools.isolate(&copy_id)?.map(|i| {
+            if let Err(e) = self.with_store(|s| Ok(s.set_team_copy(conv, &copy_id, &i.base)?)) {
+                tracing::warn!(error = %e, "could not keep the team's copy for a resume");
+            }
             let i = Arc::new(i);
             copies.insert(conv, i.clone());
             (i, true)
@@ -1297,7 +1418,7 @@ impl Orchestrator {
             to: to.clone(),
             text: text.to_owned(),
         };
-        if !self.channel.post(conv, note) {
+        if !self.post_note(conv, note) {
             return ToolOutput::error(format!(
                 "you have already posted {MAX_POSTS_PER_HELPER} messages this turn"
             ));
@@ -1359,7 +1480,7 @@ impl Orchestrator {
                 to: to.clone(),
                 text: text.to_owned(),
             };
-            return if self.channel.post(conv, note) {
+            return if self.post_note(conv, note) {
                 // `from` is "agent (dispatch id)", as run_agent_steps names it.
                 let (agent, dispatch) = from
                     .rsplit_once(" (")
@@ -1906,6 +2027,8 @@ impl Orchestrator {
                 // The failed round is tried again on the new model.
                 continue;
             }
+            // The waits are per step: a long task meets many passing rate limits.
+            reconnects = 0;
 
             if !text.trim().is_empty() {
                 step(
@@ -1943,6 +2066,7 @@ impl Orchestrator {
                     for m in &mut messages {
                         m.parts.retain(|p| !matches!(p, Part::Opaque(_)));
                     }
+                    self.keep_memory(conv, agent, &messages);
                     if let Ok(mut m) = self.memories.lock() {
                         m.insert((conv, agent.to_owned()), messages);
                     }
@@ -2020,6 +2144,10 @@ impl Orchestrator {
                 role: Role::Tool,
                 parts: results,
             });
+            // Every call has its result here, so a resume can replay it as it is.
+            if role.is_some() {
+                self.keep_memory(conv, agent, &messages);
+            }
         }
         ToolOutput::error(format!(
             "{agent} stopped after {MAX_AGENT_ROUNDS} rounds of tool calls"
@@ -2418,12 +2546,165 @@ enum Step {
     Dropped { reply: MsgId, error: String },
 }
 
+/// What a call left without a result is told, when Workspace closed mid-call.
+const NOT_FINISHED: &str = "Workspace closed before this call finished, so it has no result.";
+
+/// Give every tool call a result. Workspace closing between a reply and its
+/// calls' results (a team's lead is nearly always waiting on wait_for_team)
+/// leaves calls unanswered, and providers reject such a history.
+fn answer_open_calls(messages: &mut Vec<RenderedMessage>) {
+    let mut i = 0;
+    while i < messages.len() {
+        let calls: Vec<String> = match messages[i].role {
+            Role::Assistant => messages[i]
+                .parts
+                .iter()
+                .filter_map(|p| match p {
+                    Part::ToolCall { call_id, .. } => Some(call_id.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let next_is_results = messages.get(i + 1).is_some_and(|m| m.role == Role::Tool);
+        let answered: HashSet<String> = if next_is_results {
+            messages[i + 1]
+                .parts
+                .iter()
+                .filter_map(|p| match p {
+                    Part::ToolResult { call_id, .. } => Some(call_id.clone()),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let missing: Vec<Part> = calls
+            .into_iter()
+            .filter(|c| !answered.contains(c))
+            .map(|call_id| Part::ToolResult {
+                call_id,
+                content: vec![Part::text(NOT_FINISHED)],
+                is_error: true,
+            })
+            .collect();
+        if !missing.is_empty() {
+            if next_is_results {
+                messages[i + 1].parts.extend(missing);
+            } else {
+                messages.insert(
+                    i + 1,
+                    RenderedMessage {
+                        source_id: MsgId::new(),
+                        role: Role::Tool,
+                        parts: missing,
+                    },
+                );
+            }
+        }
+        i += 1;
+    }
+}
+
+/// A role's memory as kept in the database: each message's role and parts,
+/// signed reasoning left out, since the next task may run on another model.
+// shortcut: the whole memory is rewritten after every step (it is already
+// trimmed to the model's window), upgrade to appending if that shows up as slow.
+fn memory_to_json(messages: &[RenderedMessage]) -> String {
+    let kept: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|m| {
+            let parts: Vec<&Part> = m
+                .parts
+                .iter()
+                .filter(|p| !matches!(p, Part::Opaque(_)))
+                .collect();
+            serde_json::json!({ "role": m.role, "parts": parts })
+        })
+        .collect();
+    serde_json::Value::Array(kept).to_string()
+}
+
+fn memory_from_json(json: &str) -> Option<Vec<RenderedMessage>> {
+    #[derive(serde::Deserialize)]
+    struct Kept {
+        role: Role,
+        parts: Vec<Part>,
+    }
+    let kept: Vec<Kept> = serde_json::from_str(json).ok()?;
+    Some(
+        kept.into_iter()
+            .map(|k| RenderedMessage {
+                source_id: MsgId::new(),
+                role: k.role,
+                parts: k.parts,
+            })
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     // Tests may unwrap and expect: a panic is the failure report.
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    #[test]
+    fn calls_left_without_results_by_a_closed_workspace_are_answered() {
+        let msg = |role, parts| RenderedMessage {
+            source_id: MsgId::new(),
+            role,
+            parts,
+        };
+        let call = |id: &str| Part::ToolCall {
+            call_id: id.to_owned(),
+            name: "wait_for_team".to_owned(),
+            args_json: "{}".to_owned(),
+        };
+        let answered = |id: &str| Part::ToolResult {
+            call_id: id.to_owned(),
+            content: vec![Part::text("ok")],
+            is_error: false,
+        };
+        let mut messages = vec![
+            msg(Role::User, vec![Part::text("build it")]),
+            // Two calls, one answered before the close.
+            msg(Role::Assistant, vec![call("a"), call("b")]),
+            msg(Role::Tool, vec![answered("a")]),
+            // A call cut off, then the user's next message.
+            msg(Role::Assistant, vec![call("c")]),
+            msg(Role::User, vec![Part::text("carry on")]),
+        ];
+        answer_open_calls(&mut messages);
+        let roles: Vec<Role> = messages.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            [
+                Role::User,
+                Role::Assistant,
+                Role::Tool,
+                Role::Assistant,
+                Role::Tool,
+                Role::User
+            ]
+        );
+        let ids = |m: &RenderedMessage| -> Vec<String> {
+            m.parts
+                .iter()
+                .filter_map(|p| match p {
+                    Part::ToolResult { call_id, .. } => Some(call_id.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(ids(&messages[2]), ["a", "b"]);
+        assert_eq!(ids(&messages[4]), ["c"]);
+        // Answered histories are left as they are.
+        let before = messages.clone();
+        answer_open_calls(&mut messages);
+        assert_eq!(messages, before);
+    }
 
     fn result(text: &str) -> RenderedMessage {
         RenderedMessage {

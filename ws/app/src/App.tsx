@@ -595,6 +595,25 @@ export default function App() {
     [active, consume, thread],
   );
 
+  // Team runs cut off when Workspace closed. Checked again whenever a turn ends.
+  const [interrupted, setInterrupted] = useState<string[]>([]);
+  useEffect(() => {
+    if (busy) return;
+    api.interruptedTeamRuns().then(setInterrupted, () => setInterrupted([]));
+  }, [busy, active]);
+  const onResumeTeam = () =>
+    void onSend(
+      "Workspace closed while the team was working, and every worker stopped mid-task. Each role remembers its work up to then, the team chat so far is kept, and the team's copy of the project still holds their changes. Check where things stand, then carry on with the plan.",
+      true,
+    );
+  const onEndTeam = () => {
+    if (!active) return;
+    api.endTeamRun(active).then(
+      () => setInterrupted((xs) => xs.filter((x) => x !== active)),
+      (e) => setError(String(e)),
+    );
+  };
+
   const onRegenerate = useCallback(
     async (message: string) => {
       if (!active) return;
@@ -1116,6 +1135,17 @@ export default function App() {
               </div>
             )}
 
+            {!busy && active && interrupted.includes(active) && (
+              <div className="status-banner resume-banner" role="status">
+                <span>This team run stopped when Workspace closed.</span>
+                <button className="primary" onClick={onResumeTeam}>
+                  Resume
+                </button>
+                <button onClick={onEndTeam} title="Keep what the team did on its branch, to merge or discard from the workers' cards">
+                  End it
+                </button>
+              </div>
+            )}
             <Composer onSend={onSend} onStop={onStop} busy={busy} />
           </>
         ) : (

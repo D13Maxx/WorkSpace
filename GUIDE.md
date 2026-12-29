@@ -45,6 +45,14 @@ chat shows them with **Merge into my files** and **Discard**. Your files
 change only when you merge. With Coordinate on, sending an empty message
 carries on with the saved plan.
 
+If Workspace closes or crashes mid-run, the run is kept: the team chat, what
+each role had done up to its last finished step, and the team's copy with its
+changes. Open that chat and choose **Resume** to have the lead check where
+things stand and carry on, with each role picking up its own work, or **End
+it** to save what the team did on its branch, to merge or discard from the
+workers' cards as usual. A step in progress at the close is not saved: a
+command that was running, or a reply half written, is done again.
+
 - **Six roles.** The team has fixed roles, and the lead decides which gets
   what and when: the **explorer** maps the code, **implementers** build,
   the **tester** writes and runs tests, the **debugger** fixes failures, the

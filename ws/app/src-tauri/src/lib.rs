@@ -138,6 +138,8 @@ pub fn run() {
             commands::resolve_approval,
             commands::answer_question,
             commands::team_note,
+            commands::interrupted_team_runs,
+            commands::end_team_run,
             commands::approval_rules,
             commands::set_approval_rules,
             commands::mcp_status,

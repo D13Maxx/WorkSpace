@@ -447,6 +447,22 @@ impl Channel {
         true
     }
 
+    /// Put back the chat of a run Workspace closed on. Each line is marked as
+    /// said before the restart, so it does not count against its sender's posts.
+    pub fn restore(&self, conv: ws_context::ConvId, notes: Vec<Note>) {
+        let notes = notes
+            .into_iter()
+            .map(|n| Note {
+                from: format!("{} (before the restart)", n.from),
+                ..n
+            })
+            .collect();
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(conv, notes);
+    }
+
     /// Forget a conversation's notes, once the helpers that wrote them are done.
     pub fn clear(&self, conv: ws_context::ConvId) {
         self.0

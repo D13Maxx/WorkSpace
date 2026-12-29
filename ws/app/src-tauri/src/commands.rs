@@ -1104,6 +1104,26 @@ pub fn answer_question(state: State<'_, AppState>, call_id: String, answer: Stri
     state.orchestrator.answer_question(&call_id, answer)
 }
 
+/// Chats whose team run was cut off when Workspace closed, for the window
+/// to offer Resume or End.
+#[tauri::command]
+pub fn interrupted_team_runs(state: State<'_, AppState>) -> Vec<String> {
+    state
+        .orchestrator
+        .interrupted_team_runs()
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// End a run Workspace closed on without resuming it: the team's work so
+/// far is saved on its branch, as a finished run's is.
+#[tauri::command]
+pub fn end_team_run(state: State<'_, AppState>, conversation: String) -> CmdResult<()> {
+    let conv = conv_id(&conversation)?;
+    state.orchestrator.end_team_run(conv).map_err(err)
+}
+
 /// Tell the team working in a chat something, mid-run. Returns the team
 /// chat line, saved, so the window shows it at once.
 #[tauri::command]

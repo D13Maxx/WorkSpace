@@ -22,6 +22,8 @@ struct FakeTools {
     sealed: Arc<Mutex<Vec<String>>>,
     /// Told apart in the outline: a copy says where it is.
     place: &'static str,
+    /// The copies reopened after a restart, as (id, base).
+    reopened: Mutex<Vec<(String, String)>>,
 }
 
 #[async_trait::async_trait]
@@ -59,6 +61,13 @@ impl ToolHost for FakeTools {
                 Ok(true)
             }),
         }))
+    }
+    fn reopen(&self, id: &str, base: &str) -> Option<Result<ws_core::Isolated, String>> {
+        self.reopened
+            .lock()
+            .unwrap()
+            .push((id.to_owned(), base.to_owned()));
+        self.isolate(id)
     }
 }
 
@@ -976,9 +985,12 @@ async fn a_worker_whose_connection_drops_retries_the_same_model_before_falling_b
         !heard(&requests[2], "half"),
         "the cut-off round starts clean"
     );
+    assert_eq!(helper_retries(&h, conv), 1);
+}
 
-    let retries = h
-        .store
+/// How many times helpers waited and tried a step again in `conv`.
+fn helper_retries(h: &Harness, conv: ws_context::ConvId) -> usize {
+    h.store
         .lock()
         .unwrap()
         .list_events(conv)
@@ -989,8 +1001,17 @@ async fn a_worker_whose_connection_drops_retries_the_same_model_before_falling_b
             _ => Vec::new(),
         })
         .filter(|e| matches!(e, ws_context::HelperEntry::Retry { .. }))
-        .count();
-    assert_eq!(retries, 1);
+        .count()
+}
+
+fn rate_limit() -> Scripted {
+    Scripted::RefusesToStart {
+        error: ws_context::BackendError::Http {
+            backend: "fake".into(),
+            status: 429,
+            message: "Rate limit reached on tokens per minute".to_owned(),
+        },
+    }
 }
 
 /// The worker's models when its first reply is rate limited, with these fallbacks.
@@ -998,13 +1019,7 @@ async fn rate_limited_worker(fallbacks: Vec<ModelRef>) -> (Vec<String>, usize) {
     let h = harness_full(
         vec![
             dispatch("d1", "worker"),
-            Scripted::RefusesToStart {
-                error: ws_context::BackendError::Http {
-                    backend: "fake".into(),
-                    status: 429,
-                    message: "Rate limit reached on tokens per minute".to_owned(),
-                },
-            },
+            rate_limit(),
             Scripted::Text(vec!["done".to_owned()]),
             Scripted::Text(vec!["all done".to_owned()]),
         ],
@@ -1020,20 +1035,34 @@ async fn rate_limited_worker(fallbacks: Vec<ModelRef>) -> (Vec<String>, usize) {
         .iter()
         .map(|r| r.model.model_id.clone())
         .collect();
-    let retries = h
-        .store
-        .lock()
-        .unwrap()
-        .list_events(conv)
-        .unwrap()
-        .into_iter()
-        .flat_map(|e| match e.kind {
-            ws_context::EventKind::HelperLog { entries, .. } => entries,
-            _ => Vec::new(),
-        })
-        .filter(|e| matches!(e, ws_context::HelperEntry::Retry { .. }))
-        .count();
-    (models, retries)
+    (models, helper_retries(&h, conv))
+}
+
+#[tokio::test]
+async fn a_worker_gets_every_wait_again_for_each_step_it_is_rate_limited_on() {
+    // One wait each time: a worker that spent it on its first step still
+    // waits out a rate limit on a later one.
+    let h = harness_full(
+        vec![
+            dispatch("d1", "worker"),
+            rate_limit(),
+            Scripted::calls("w1", "read_file", "{}"),
+            rate_limit(),
+            Scripted::Text(vec!["done".to_owned()]),
+            Scripted::Text(vec!["all done".to_owned()]),
+        ],
+        worker_agents(),
+        vec![std::time::Duration::ZERO],
+    );
+    let conv = h.conversation();
+    run(&h, conv, true).await;
+    assert_eq!(helper_retries(&h, conv), 2);
+    let requests = h.backend.requests();
+    assert_eq!(requests.len(), 6);
+    assert!(
+        heard(&requests[5], "done") && !heard(&requests[5], "Rate limit"),
+        "the lead hears the worker's report, not its failure"
+    );
 }
 
 #[tokio::test]
@@ -1697,4 +1726,155 @@ async fn a_team_run_shares_one_copy_and_saves_it_once_at_the_end() {
     }
     let lead = to_model(&h, "fake-1");
     assert!(heard(lead.last().unwrap(), "the team's shared copy"));
+}
+
+// ---- a team run Workspace closed on ----
+
+/// What a kept role memory looks like: its first task and how far it got.
+const KEPT_MEMORY: &str = r#"[{"role":"user","parts":[{"type":"text","text":"build the parser"}]},{"role":"assistant","parts":[{"type":"text","text":"started on the parser"}]}]"#;
+
+#[tokio::test(start_paused = true)]
+async fn a_team_run_keeps_its_copy_chat_and_memories_while_it_runs_and_forgets_them_after() {
+    let h = harness_with(Vec::new(), worker_agents());
+    h.orch
+        .set_worker_model(Some(ModelRef::new("fake", "fake-2")));
+    h.tools
+        .copy
+        .lock()
+        .unwrap()
+        .replace(Arc::new(FakeTools::default()));
+    let lead = |s| h.backend.script_for("fake-1", s);
+    let worker = |s| h.backend.script_for("fake-2", s);
+    lead(dispatch("d1", "implementer"));
+    lead(Scripted::calls(
+        "p1",
+        "post_message",
+        r#"{"text":"use the new parser"}"#,
+    ));
+    lead(Scripted::calls("w1", "wait_for_team", "{}"));
+    lead(Scripted::Text(vec!["done".to_owned()]));
+    worker(Scripted::calls("r1", "read_file", r#"{"path":"a.rs"}"#));
+    worker(later(120, Scripted::Text(vec!["built it".to_owned()])));
+    let conv = h.conversation();
+
+    let (tx, mut rx) = mpsc::channel(256);
+    let orch = h.orch.clone();
+    let turn =
+        tokio::spawn(async move { orch.run_team_turn(conv, tx, CancellationToken::new()).await });
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    // Mid-run, while the worker waits on its model.
+    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    let kept = h
+        .store
+        .lock()
+        .unwrap()
+        .load_team_run(conv)
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.copy, Some(("team-d1".to_owned(), "abc123".to_owned())));
+    assert!(kept.notes.iter().any(|n| n.text == "use the new parser"));
+    let (copy, memory) = &kept.memories[0];
+    assert_eq!(copy, "implementer");
+    assert!(
+        memory.contains("read_file done"),
+        "kept after its first step: {memory}"
+    );
+    assert!(
+        h.orch.interrupted_team_runs().is_empty(),
+        "a run going now is not cut off"
+    );
+
+    turn.await.unwrap().unwrap();
+    assert_eq!(h.store.lock().unwrap().load_team_run(conv).unwrap(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_team_run_cut_off_resumes_with_its_chat_memory_and_copy() {
+    let h = harness_with(Vec::new(), worker_agents());
+    h.orch
+        .set_worker_model(Some(ModelRef::new("fake", "fake-2")));
+    h.tools
+        .copy
+        .lock()
+        .unwrap()
+        .replace(Arc::new(FakeTools::default()));
+    let conv = h.conversation();
+    // What a run left when Workspace closed on it.
+    {
+        let s = h.store.lock().unwrap();
+        s.start_team_run(conv).unwrap();
+        s.set_team_copy(conv, "team-d0", "abc123").unwrap();
+        s.add_team_note(
+            conv,
+            &ws_store::TeamNote {
+                sender: "implementer (d0)".to_owned(),
+                recipient: None,
+                text: "halfway through the parser".to_owned(),
+            },
+        )
+        .unwrap();
+        s.save_team_memory(conv, "implementer", KEPT_MEMORY)
+            .unwrap();
+    }
+    assert_eq!(h.orch.interrupted_team_runs(), vec![conv]);
+
+    let lead = |s| h.backend.script_for("fake-1", s);
+    lead(dispatch("d1", "implementer"));
+    lead(Scripted::calls("w1", "wait_for_team", "{}"));
+    lead(Scripted::Text(vec!["done".to_owned()]));
+    h.backend.script_for(
+        "fake-2",
+        Scripted::Text(vec!["finished the parser".to_owned()]),
+    );
+    run_team(&h, conv).await;
+
+    let worker = to_model(&h, "fake-2");
+    assert!(
+        heard(&worker[0], "started on the parser"),
+        "the role remembers"
+    );
+    assert_eq!(
+        worker[0].view.messages.len(),
+        3,
+        "its task, its progress, the new task"
+    );
+    assert!(
+        heard(
+            to_model(&h, "fake-1").last().unwrap(),
+            "halfway through the parser"
+        ),
+        "the lead hears the chat so far"
+    );
+    assert_eq!(
+        *h.tools.reopened.lock().unwrap(),
+        [("team-d0".to_owned(), "abc123".to_owned())],
+        "the team's copy is picked up, not made again"
+    );
+    assert_eq!(*h.tools.sealed.lock().unwrap(), ["Workspace team run"]);
+    assert!(h.orch.interrupted_team_runs().is_empty());
+    assert_eq!(h.store.lock().unwrap().load_team_run(conv).unwrap(), None);
+}
+
+#[tokio::test]
+async fn ending_a_cut_off_run_saves_its_copy_and_forgets_the_rest() {
+    let h = harness_with(Vec::new(), worker_agents());
+    h.tools
+        .copy
+        .lock()
+        .unwrap()
+        .replace(Arc::new(FakeTools::default()));
+    let conv = h.conversation();
+    {
+        let s = h.store.lock().unwrap();
+        s.start_team_run(conv).unwrap();
+        s.set_team_copy(conv, "team-d0", "abc123").unwrap();
+        s.save_team_memory(conv, "tester", KEPT_MEMORY).unwrap();
+    }
+    h.orch.end_team_run(conv).unwrap();
+    assert_eq!(
+        *h.tools.sealed.lock().unwrap(),
+        ["Workspace team run (stopped)"]
+    );
+    assert!(h.orch.interrupted_team_runs().is_empty());
+    assert_eq!(h.store.lock().unwrap().load_team_run(conv).unwrap(), None);
 }
