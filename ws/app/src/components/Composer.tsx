@@ -32,10 +32,10 @@ export function Composer({ onSend, onStop, busy }: Props) {
   };
 
   const placeholder = busy
-    ? "Streaming… press Esc to stop"
+    ? "Writing · Esc to stop"
     : coordinate
-      ? "Task for the coordinator, or send empty to continue its plan"
-      : "Send a message (Enter to send)";
+      ? "A task for the team, or send empty to carry on with its plan"
+      : "Message";
 
   return (
     <div className="composer">

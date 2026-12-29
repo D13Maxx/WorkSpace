@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { api, type BranchOnGithub, type Branches, type GitChange, type SearchMatch } from "../api";
 import type { OpenFile } from "./Explorer";
 import { gitChanged } from "../git";
+import { I, Icon } from "./icons";
 
 export function Search({ root, onOpen }: { root: string; onOpen: (f: OpenFile) => void }) {
   const [query, setQuery] = useState("");
@@ -160,7 +161,7 @@ export function Changes({
         aria-label={`${action === "stage" ? "Stage" : "Unstage"} ${c.path}`}
         title={action === "stage" ? "Stage for the next commit" : "Take out of the next commit (the change stays)"}
       >
-        {action === "stage" ? "+" : "−"}
+        <Icon d={action === "stage" ? I.plus : I.minus} />
       </button>
     </li>
   );

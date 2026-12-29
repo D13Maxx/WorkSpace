@@ -3,6 +3,7 @@ import { board, workerLabels, type BoardStatus, type TeamItem, type Worker, type
 import { api, ask, type BoardEntry, type ChangedFile, type WorkerCopy } from "../api";
 import { Step } from "./HelperPanel";
 import { ToolArgs } from "./ToolArgs";
+import { I, Icon } from "./icons";
 
 const LABEL: Record<WorkerStatus, string> = {
   working: "Working",
@@ -11,6 +12,18 @@ const LABEL: Record<WorkerStatus, string> = {
   done: "Done",
   failed: "Failed",
   stopped: "Stopped",
+};
+
+/** Each state's status dot: brass while working or waiting on you. */
+const DOT: Record<WorkerStatus | BoardStatus, string> = {
+  working: "working",
+  retrying: "working",
+  "needs-you": "blocked",
+  blocked: "blocked",
+  idle: "off",
+  done: "ok",
+  failed: "failed",
+  stopped: "off",
 };
 
 const BOARD: Record<BoardStatus, string> = {
@@ -32,6 +45,7 @@ function Board({ workers, busy, onOpen }: { workers: Worker[]; busy: boolean; on
             {r.agent}
           </button>
           <span className={`agent-status board-${r.status}`} title={r.why || undefined}>
+            <span className={`dot ${DOT[r.status]}`} />
             {BOARD[r.status]}
           </span>
           {r.why && <span className="muted board-why">{r.why}</span>}
@@ -108,7 +122,7 @@ export function AgentView({
         </span>
         <span className="group-actions">
           <button onClick={onClose} title="Back to the editor" aria-label="Close agents">
-            ✕
+            <Icon d={I.close} />
           </button>
         </span>
       </div>
@@ -318,7 +332,7 @@ function Say({ onNote }: { onNote: (text: string) => Promise<void> }) {
           }
         }}
         rows={1}
-        placeholder="Tell the team…"
+        placeholder="Tell the team"
         title="The lead reads it first, then every worker"
         aria-label="Tell the team"
       />
@@ -397,7 +411,10 @@ function Pane({
     <section id={`pane-${w.dispatch}`} className={`agent-pane ${w.status}`} aria-label={`${label}: ${LABEL[w.status]}`}>
       <header>
         <strong>{label}</strong>
-        <span className={`agent-status ${w.status}`}>{LABEL[w.status]}</span>
+        <span className={`agent-status ${w.status}`}>
+          <span className={`dot ${DOT[w.status]}`} />
+          {LABEL[w.status]}
+        </span>
         <span className="muted agent-meta">
           {w.model} · {w.steps} step{w.steps === 1 ? "" : "s"}
         </span>

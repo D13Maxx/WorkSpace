@@ -4,6 +4,7 @@
 import { useEffect, useRef, useState } from "react";
 import { DebugSession, type Frame, type Variable } from "../dap";
 import type { OpenFile } from "./Explorer";
+import { I, Icon } from "./icons";
 
 interface Props {
   root: string;
@@ -98,7 +99,7 @@ export function DebugPanel({ root, path, runKey, onOpen, onClose }: Props) {
           </button>
           {state === "ended" ? (
             <button onClick={onClose} aria-label="Close the debugger">
-              ✕
+              <Icon d={I.close} />
             </button>
           ) : (
             <button className="danger" onClick={() => void s?.stop()}>
@@ -154,7 +155,7 @@ function Var({ v, session }: { v: Variable; session: DebugSession | null }) {
         title={v.type}
         aria-expanded={v.ref ? kids !== null : undefined}
       >
-        <span className="tree-icon">{v.ref ? (kids ? "▾" : "▸") : " "}</span>
+        <span className="tree-icon">{v.ref && <Icon d={kids ? I.chevronDown : I.chevronRight} />}</span>
         <span className="var-name">{v.name}</span> = <span className="var-value">{v.value}</span>
       </button>
       {kids && <Vars vars={kids} session={session} />}

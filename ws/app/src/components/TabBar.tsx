@@ -3,6 +3,7 @@
 
 import { baseName, type OpenFile } from "./Explorer";
 import { hasDraft } from "./FileViewer";
+import { I, Icon } from "./icons";
 
 /** Two tabs are the same tab when they show the same file the same way. */
 export const tabKey = (f: OpenFile) => `${f.root}|${f.path}|${f.diff ? "diff" : "file"}`;
@@ -33,10 +34,10 @@ export function TabBar({ tabs, active, onSelect, onClose }: Props) {
             >
               {baseName(t.path)}
               {t.diff ? " (changes)" : ""}
-              {!t.diff && hasDraft(t.root, t.path) && <span className="tab-dot" title="Unsaved changes"> ●</span>}
+              {!t.diff && hasDraft(t.root, t.path) && <span className="dot unsaved" title="Unsaved changes" />}
             </button>
             <button className="tab-close" aria-label={`Close ${baseName(t.path)}`} onClick={() => onClose(t)}>
-              ✕
+              <Icon d={I.close} />
             </button>
           </div>
         );

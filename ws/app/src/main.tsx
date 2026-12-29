@@ -3,6 +3,8 @@ import ReactDOM from "react-dom/client";
 import App from "./App";
 import { BlueprintWindow } from "./components/BlueprintFile";
 import { LanguagesWindow } from "./components/Languages";
+import "@fontsource-variable/geist";
+import "@fontsource-variable/geist-mono";
 import "./styles.css";
 
 const root = document.getElementById("root");

@@ -4,6 +4,7 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import { baseName } from "./Explorer";
+import { I, Icon } from "./icons";
 
 interface Props {
   folder: string;
@@ -69,7 +70,7 @@ export function GraphDialog({ folder, onClose, onStartAi, onOpenSettings, onAddF
         <header>
           <h2>Knowledge graph: {baseName(folder)}</h2>
           <button onClick={onClose} aria-label="Close">
-            ✕
+            <Icon d={I.close} />
           </button>
         </header>
         <p className="muted graph-folder" title={folder}>

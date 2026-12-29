@@ -26,6 +26,7 @@ import { TerminalPanel } from "./components/TerminalPanel";
 import { gitChanged, lineBlameEnabled, setLineBlameEnabled } from "./git";
 import { DEFAULT_KEYMAP, comboOf, keysFor, normalize, parseKeymap } from "./keymap";
 import { setVimEnabled, setWindowCommands, vimEnabled } from "./vim";
+import { I, Icon } from "./components/icons";
 
 /** The chat pane's width is the user's; these only keep the panes usable. */
 const MIN_CHAT = 300;
@@ -66,6 +67,7 @@ export default function App() {
   const [active, setActive] = useState<string | null>(null);
   const [thread, setThread] = useState<Thread | null>(null);
   const [models, setModels] = useState<ModelOption[]>([]);
+  const modelNames = useMemo(() => new Map(models.map((m) => [m.model_id, m.display_name])), [models]);
 
   // While a turn streams, the reply lives here rather than in `thread`: the
   // message row does not exist until it completes.
@@ -858,7 +860,7 @@ export default function App() {
           <div className="error-banner keymap-problems" role="alert">
             <span>{keymapProblems}</span>
             <button onClick={() => setKeymapProblems(null)} aria-label="Dismiss">
-              ✕
+              <Icon d={I.close} />
             </button>
           </div>
         )}
@@ -905,14 +907,14 @@ export default function App() {
                 />
                 <span className="group-actions">
                   <button onClick={() => splitEditor("row")} disabled={groups.length >= MAX_SPLITS} title="Split right (Ctrl+\)" aria-label="Split right">
-                    ◫
+                    <Icon d={I.splitRight} />
                   </button>
                   <button onClick={() => splitEditor("column")} disabled={groups.length >= MAX_SPLITS} title="Split down" aria-label="Split down">
-                    ⊟
+                    <Icon d={I.splitDown} />
                   </button>
                   {groups.length > 1 && (
                     <button onClick={() => closeSplit(gi)} title="Close this split; its tabs move next door" aria-label="Close split">
-                      ✕
+                      <Icon d={I.close} />
                     </button>
                   )}
                 </span>
@@ -1051,7 +1053,7 @@ export default function App() {
                 }}
               >
                 <option value={`${thread.backend}/${thread.model_id}`}>
-                  {thread.backend} / {thread.model_id}
+                  {modelNames.get(thread.model_id) ?? thread.model_id}
                 </option>
                 {Object.entries(
                   models
@@ -1082,6 +1084,7 @@ export default function App() {
 
             <MessageList
               messages={thread.messages}
+              modelNames={modelNames}
               helpers={helperLogs}
               streaming={streaming}
               streamingReasoning={reasoning}

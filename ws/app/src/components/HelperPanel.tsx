@@ -1,4 +1,6 @@
 import type { HelperEntry, HelperLog } from "../api";
+import { I, Icon } from "./icons";
+import { ToolStep } from "./ToolStep";
 
 /** A JSON argument, or "" when the arguments do not parse or lack it. */
 function arg(args: string, key: string): string {
@@ -64,15 +66,7 @@ export function Step({ entry, result }: { entry: HelperEntry; result?: Extract<H
           </div>
         );
       }
-      return (
-        <details className={`helper-call ${result?.is_error ? "failure" : ""}`}>
-          <summary>
-            <code>{entry.name}</code> <span className="muted">{entry.args}</span>
-            {!result && <span className="muted"> · running…</span>}
-          </summary>
-          {result && <pre>{result.text}</pre>}
-        </details>
-      );
+      return <ToolStep name={entry.name} args={entry.args} result={result} running={!result} />;
     case "result":
       return null;
   }
@@ -90,6 +84,7 @@ export function HelperPanel({ args, log, running }: { args: string; log?: Helper
   return (
     <details className="helper-panel">
       <summary>
+        <Icon d={I.chevronRight} />
         <strong>{agent}</strong>{" "}
         <span className="muted">
           {steps} step{steps === 1 ? "" : "s"}

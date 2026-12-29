@@ -5,7 +5,7 @@
 
 import { useEffect, useRef } from "react";
 import { EditorView, basicSetup } from "codemirror";
-import { Compartment, EditorState, type Extension } from "@codemirror/state";
+import { Compartment, EditorState, Prec, type Extension } from "@codemirror/state";
 import { keymap } from "@codemirror/view";
 import { indentWithTab } from "@codemirror/commands";
 import { StreamLanguage } from "@codemirror/language";
@@ -131,10 +131,23 @@ function language(ext: string): Extension {
   }
 }
 
-const fill = EditorView.theme({
-  "&": { height: "100%" },
-  ".cm-scroller": { fontFamily: 'ui-monospace, "Cascadia Mono", Consolas, monospace' },
-});
+// One Dark's colours for the code, on the app's own graphite ground.
+const fill = Prec.highest(
+  EditorView.theme(
+    {
+      "&": { height: "100%", backgroundColor: "var(--bg)" },
+      ".cm-scroller": { fontFamily: "var(--mono)", fontSize: "13px", lineHeight: "1.6" },
+      ".cm-gutters": { backgroundColor: "var(--bg)", border: "none", color: "var(--muted)" },
+      ".cm-activeLine": { backgroundColor: "rgba(237, 237, 237, 0.03)" },
+      ".cm-activeLineGutter": { backgroundColor: "transparent", color: "var(--text-2)" },
+      "&.cm-focused .cm-cursor": { borderLeftColor: "var(--accent)" },
+      ".cm-selectionBackground, &.cm-focused .cm-selectionBackground, ::selection": {
+        backgroundColor: "rgba(214, 167, 86, 0.22) !important",
+      },
+    },
+    { dark: true },
+  ),
+);
 
 interface Props {
   /** The text to start from. A new value replaces the document. */

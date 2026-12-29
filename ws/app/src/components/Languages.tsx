@@ -89,7 +89,7 @@ export function Languages({ setup = false }: { setup?: boolean }) {
             <ul className="language-parts">
               {pack.parts.map((part) => (
                 <li key={part.name} className={part.present ? "ok" : "muted"}>
-                  {part.present ? "✓" : "○"} {part.name}
+                  <span className={`dot ${part.present ? "ok" : "off"}`} /> {part.name}
                 </li>
               ))}
             </ul>

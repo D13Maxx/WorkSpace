@@ -8,6 +8,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { api } from "../api";
 import { baseName } from "./Explorer";
+import { I, Icon } from "./icons";
 
 interface Session {
   key: number;
@@ -156,7 +157,7 @@ export function TerminalPanel({ open, root, newKey, height, onResize, onHide }: 
                 {s.exited ? " (exited)" : ""}
               </button>
               <button aria-label={`Close shell ${i + 1}`} onClick={() => close(s.key)}>
-                ✕
+                <Icon d={I.close} />
               </button>
             </span>
           ))}
@@ -166,7 +167,7 @@ export function TerminalPanel({ open, root, newKey, height, onResize, onHide }: 
             +
           </button>
           <button onClick={onHide} title="Hide; shells keep running (Ctrl+`)" aria-label="Hide terminal">
-            ▾
+            <Icon d={I.chevronDown} />
           </button>
         </span>
       </header>
