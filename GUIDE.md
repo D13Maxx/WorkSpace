@@ -57,7 +57,8 @@ command that was running, or a reply half written, is done again.
   what and when: the **explorer** maps the code, **implementers** build,
   the **tester** writes and runs tests, the **debugger** fixes failures, the
   **reviewer** checks changes, and the **docs-writer** updates documentation.
-  The explorer and reviewer only read. Up to two copies of a role work at
+  The explorer and reviewer only read: they get no tool that changes files
+  or runs a command, even in the team's copy, and a call to one is refused. Up to two copies of a role work at
   once (`implementer` and `implementer-2`), six workers in all. A role
   remembers its earlier tasks in the run, so the lead sends a fix back to
   the copy that wrote the code.

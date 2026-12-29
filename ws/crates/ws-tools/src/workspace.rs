@@ -601,8 +601,12 @@ impl ToolHost for Workspace {
         specs
     }
 
+    fn changes_files(&self, name: &str) -> bool {
+        matches!(name, "write_file" | "edit_file" | "create_folder")
+    }
+
     fn needs_approval(&self, name: &str) -> bool {
-        if self.isolated && matches!(name, "write_file" | "edit_file" | "create_folder") {
+        if self.isolated && self.changes_files(name) {
             return false;
         }
         !matches!(
@@ -975,6 +979,10 @@ mod tests {
         assert!(!ws.needs_approval("read_file"));
         assert!(ws.needs_approval("write_file"));
         assert!(ws.needs_approval("run_command"));
+        // Writers are marked as such, so reading roles never get them, even in
+        // a team's copy where they run without asking.
+        assert!(ws.changes_files("write_file") && ws.changes_files("edit_file"));
+        assert!(!ws.changes_files("read_file") && !ws.changes_files("run_command"));
         let r = ws.call("run_command", json!({"command": "echo hi"})).await;
         assert!(r.text.contains("hi"), "{}", r.text);
     }

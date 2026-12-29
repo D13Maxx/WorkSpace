@@ -1507,6 +1507,17 @@ impl Orchestrator {
             };
         }
 
+        // A reading worker is refused anything else, even a tool it was not offered.
+        if let Some(agent) = helper.map(|h| sender(h).0) {
+            if crate::agents::reads_only(agent)
+                && !crate::agents::reading_tool(host.as_ref(), &call.name)
+            {
+                return ToolOutput::error(format!(
+                    "{agent} only reads, so it cannot use {}; report what should change instead",
+                    call.name
+                ));
+            }
+        }
         let allowed = self.rules.read().is_ok_and(|r| r.allows(&call.name, &args));
         if host.needs_approval_for(&call.name, &args) && !allowed {
             let (tx, rx) = oneshot::channel();
@@ -1911,6 +1922,12 @@ impl Orchestrator {
         // Workers run side by side: each opening its own folder picker would
         // stack them up. The coordinator asks, and names the folder in the brief.
         tools.retain(|t| t.name != "choose_location");
+        let reads_only = crate::agents::reads_only(agent);
+        if reads_only {
+            let host = scope.or(self.tools.as_ref());
+            tools
+                .retain(|t| host.is_some_and(|h| crate::agents::reading_tool(h.as_ref(), &t.name)));
+        }
         tools.push(post_spec());
         if self.team_convs.lock().is_ok_and(|t| t.contains(&conv)) {
             tools.extend(board_specs());
@@ -2006,7 +2023,19 @@ impl Orchestrator {
                 tools: tools
                     .iter()
                     .cloned()
-                    .chain(self.team_host(conv).map(|k| k.specs()).unwrap_or_default())
+                    .chain(
+                        self.team_host(conv)
+                            .map(|k| {
+                                let mut specs = k.specs();
+                                if reads_only {
+                                    specs.retain(|t| {
+                                        crate::agents::reading_tool(k.as_ref(), &t.name)
+                                    });
+                                }
+                                specs
+                            })
+                            .unwrap_or_default(),
+                    )
                     .collect(),
             };
             let mut text = String::new();

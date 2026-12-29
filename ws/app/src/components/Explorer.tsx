@@ -338,7 +338,15 @@ export function Explorer({
         : folders[0]
           ? { root: folders[0], dir: "" }
           : null;
-  const where = place ? (place.dir ? `${baseName(place.root)}/${place.dir}` : baseName(place.root)) : "";
+  // A new folder going outside every open folder: it opens on its own, not its parent.
+  const [outside, setOutside] = useState<string | null>(null);
+  const where = outside
+    ? baseName(outside)
+    : place
+      ? place.dir
+        ? `${baseName(place.root)}/${place.dir}`
+        : baseName(place.root)
+      : "";
 
   /** The open folder holding `folder`, or `folder` itself as a new root. */
   const locate = (folder: string): Place => {
@@ -361,8 +369,12 @@ export function Explorer({
     const folder = await pickFolder(start, `Where should the new ${kind} go?`);
     if (!folder) return;
     const p = locate(folder);
-    if (!folders.includes(p.root)) onAddFolder(p.root);
-    setPicked(p);
+    const loose = !folders.includes(p.root);
+    setOutside(loose && kind === "folder" ? p.root : null);
+    if (!loose || kind === "file") {
+      if (loose) onAddFolder(p.root);
+      setPicked(p);
+    }
     setName("");
     setError(null);
     setCreating(kind);
@@ -414,7 +426,24 @@ export function Explorer({
 
   const create = async () => {
     const typed = name.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
-    if (!place || !typed) return;
+    if (!typed) return;
+    if (creating === "folder" && outside) {
+      try {
+        await api.createDir(outside, typed);
+        const sep = outside.includes("\\") ? "\\" : "/";
+        const made = outside.replace(/[\\/]+$/, "") + sep + typed.replace(/\//g, sep);
+        onAddFolder(made);
+        setPicked({ root: made, dir: "" });
+        setOutside(null);
+        setCreating(null);
+        setName("");
+        setError(null);
+      } catch (err) {
+        setError(String(err));
+      }
+      return;
+    }
+    if (!place) return;
     const path = place.dir ? `${place.dir}/${typed}` : typed;
     try {
       if (creating === "folder") {
@@ -493,7 +522,7 @@ export function Explorer({
         />
       </div>
 
-      {creating && place && (
+      {creating && (place || outside) && (
         <form
           className="explorer-new"
           onSubmit={(e) => {
@@ -513,6 +542,7 @@ export function Explorer({
             onKeyDown={(e) => {
               if (e.key === "Escape") {
                 setCreating(null);
+                setOutside(null);
                 setName("");
               }
             }}

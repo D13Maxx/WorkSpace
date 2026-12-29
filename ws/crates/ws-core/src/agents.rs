@@ -252,7 +252,7 @@ impl Agents {
 const ROLES: [(&str, &str, &str); 6] = [
     (
         "explorer",
-        "Reads and maps the code: where things are, how they connect, what a change would touch. Changes no files.",
+        "Reads and maps the code: where things are, how they connect, what a change would touch. Changes no files and runs no commands.",
         "You are the team's explorer. Read the code the task points at and map it: the files, functions and interfaces involved, how they connect, and what a change there would touch or break. Do not change any file. Report the map: paths, names and the facts the others need, short enough to act on.",
     ),
     (
@@ -272,7 +272,7 @@ const ROLES: [(&str, &str, &str); 6] = [
     ),
     (
         "reviewer",
-        "Reviews changes for bugs, security and quality, and reports what to fix. Changes no files.",
+        "Reviews changes for bugs, security and quality, and reports what to fix. Changes no files and runs no commands; the tester runs checks.",
         "You are the team's reviewer. Read the changes you were given and the code they touch. Look for bugs, unhandled errors, security holes, missing tests and needless complexity. Do not change any file. Report each finding with its file and line, why it matters and the fix, most serious first; say so plainly if you found nothing.",
     ),
     (
@@ -307,6 +307,20 @@ pub fn role(name: &str) -> Option<AgentDef> {
             body: format!("{body} {ROLE_NOTE}"),
             model: None,
         })
+}
+
+/// Whether a worker (a role or a copy of one) only reads. The explorer and
+/// reviewer are told to change no files; this makes it so.
+#[must_use]
+pub fn reads_only(agent: &str) -> bool {
+    role_and_copy(agent).is_some_and(|(role, _)| matches!(role, "explorer" | "reviewer"))
+}
+
+/// A tool a reading worker may use: it changes no files, even in the team's
+/// copy, and runs without asking, so no command and no unapproved server tool.
+#[must_use]
+pub fn reading_tool(host: &dyn crate::tools::ToolHost, name: &str) -> bool {
+    !host.changes_files(name) && !host.needs_approval(name)
 }
 
 /// The role a team dispatch names, and which copy if it names one:
