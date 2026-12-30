@@ -767,6 +767,7 @@ pub fn open_chooser(app: &AppHandle, alone: bool) -> tauri::Result<()> {
         tauri::WebviewUrl::App("index.html".into()),
     )
     .title("Choose languages — Workspace setup")
+    .theme(Some(tauri::Theme::Dark))
     .inner_size(720.0, 760.0)
     .min_inner_size(560.0, 480.0)
     .initialization_script("window.__WORKSPACE_LANGUAGES__ = true;")

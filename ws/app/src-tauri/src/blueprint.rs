@@ -124,6 +124,7 @@ pub async fn open_blueprint_window(
     let file = serde_json::json!({ "root": root, "path": path, "dir": dir });
     WebviewWindowBuilder::new(&app, label, WebviewUrl::App("index.html".into()))
         .title(format!("{name} — Workshop — Workspace"))
+        .theme(Some(tauri::Theme::Dark))
         .inner_size(1280.0, 820.0)
         .min_inner_size(720.0, 480.0)
         .initialization_script(format!("window.__WORKSPACE_BLUEPRINT__ = {file};"))

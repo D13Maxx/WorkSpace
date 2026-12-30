@@ -385,6 +385,7 @@ pub async fn open(app: &tauri::AppHandle, project: &str) -> Result<String, Strin
         let handle = app.clone();
         WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::External(target))
             .title(title)
+            .theme(Some(tauri::Theme::Dark))
             .inner_size(1280.0, 860.0)
             .build()
             .map_err(|e| e.to_string())?
