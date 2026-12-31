@@ -729,8 +729,8 @@ fn winget_alias() -> Option<PathBuf> {
     if !cfg!(windows) {
         return None;
     }
-    let alias = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-        .join(r"Microsoft\WindowsApps\winget.exe");
+    let alias =
+        PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Microsoft\WindowsApps\winget.exe");
     std::fs::symlink_metadata(&alias).is_ok().then_some(alias)
 }
 
@@ -884,7 +884,11 @@ pub async fn install_language_pack(app: AppHandle, id: String) -> Result<(), Str
                 lang.name
             ));
         }
-        let shell: (&str, &str) = if cfg!(windows) { ("cmd", "/C") } else { ("sh", "-c") };
+        let shell: (&str, &str) = if cfg!(windows) {
+            ("cmd", "/C")
+        } else {
+            ("sh", "-c")
+        };
         let exe = search
             .find(&[shell.0])
             .ok_or_else(|| format!("{} was not found to run the commands", shell.0))?;
@@ -1045,7 +1049,11 @@ fn checked(lang: CustomLanguage) -> Result<CustomLanguage, String> {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    let slug = slug.split('-').filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-");
+    let slug = slug
+        .split('-')
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
     if slug.is_empty() {
         return Err("The name needs a letter or a digit.".to_owned());
     }
@@ -1056,7 +1064,9 @@ fn checked(lang: CustomLanguage) -> Result<CustomLanguage, String> {
             continue;
         }
         if ext.len() > 12 || !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
-            return Err(format!("\"{ext}\" is not a file type: use letters and digits, like rb or ex."));
+            return Err(format!(
+                "\"{ext}\" is not a file type: use letters and digits, like rb or ex."
+            ));
         }
         if !extensions.contains(&ext) {
             extensions.push(ext);
@@ -1105,7 +1115,11 @@ pub fn custom_languages(app: AppHandle) -> Vec<CustomLanguage> {
 pub async fn add_language(app: AppHandle, language: CustomLanguage) -> Result<(), String> {
     use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons, MessageDialogKind};
     let lang = checked(language)?;
-    let mut text = format!("Add {} for .{} files?", lang.name, lang.extensions.join(", ."));
+    let mut text = format!(
+        "Add {} for .{} files?",
+        lang.name,
+        lang.extensions.join(", .")
+    );
     if !lang.install.is_empty() {
         text.push_str("\n\nInstalling it runs:\n");
         for line in &lang.install {
@@ -1113,7 +1127,10 @@ pub async fn add_language(app: AppHandle, language: CustomLanguage) -> Result<()
         }
     }
     if !lang.server.is_empty() {
-        text.push_str(&format!("\nIts language server starts with:\n  {}\n", lang.server));
+        text.push_str(&format!(
+            "\nIts language server starts with:\n  {}\n",
+            lang.server
+        ));
     }
     text.push_str("\nOnly add commands you trust: they run with your permissions.");
     let ask = app.clone();
@@ -1285,18 +1302,39 @@ mod tests {
             check: check.to_owned(),
             server: server.to_owned(),
         };
-        let ok = checked(lang(" Elixir & Erlang ", &[".EX", "exs", "ex", " "], "elixir", "elixir-ls   --stdio")).unwrap();
+        let ok = checked(lang(
+            " Elixir & Erlang ",
+            &[".EX", "exs", "ex", " "],
+            "elixir",
+            "elixir-ls   --stdio",
+        ))
+        .unwrap();
         assert_eq!(ok.id, "custom-elixir-erlang");
         assert_eq!(ok.name, "Elixir & Erlang");
         assert_eq!(ok.extensions, ["ex", "exs"]);
         assert_eq!(ok.install, ["winget install Elixir"]);
         assert_eq!(ok.server, "elixir-ls --stdio");
         assert!(checked(lang("", &["ex"], "elixir", "")).is_err(), "a name");
-        assert!(checked(lang("Elixir", &[], "elixir", "")).is_err(), "a file type");
-        assert!(checked(lang("Elixir", &["e x"], "elixir", "")).is_err(), "a plain file type");
-        assert!(checked(lang("Elixir", &["ex"], "", "")).is_err(), "something to check");
-        assert!(checked(lang("Elixir", &["ex"], "a b", "")).is_err(), "one program");
-        assert!(checked(lang("!!!", &["ex"], "elixir", "")).is_err(), "a usable id");
+        assert!(
+            checked(lang("Elixir", &[], "elixir", "")).is_err(),
+            "a file type"
+        );
+        assert!(
+            checked(lang("Elixir", &["e x"], "elixir", "")).is_err(),
+            "a plain file type"
+        );
+        assert!(
+            checked(lang("Elixir", &["ex"], "", "")).is_err(),
+            "something to check"
+        );
+        assert!(
+            checked(lang("Elixir", &["ex"], "a b", "")).is_err(),
+            "one program"
+        );
+        assert!(
+            checked(lang("!!!", &["ex"], "elixir", "")).is_err(),
+            "a usable id"
+        );
     }
 
     #[test]

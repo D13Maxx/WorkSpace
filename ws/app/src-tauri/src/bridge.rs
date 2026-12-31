@@ -336,15 +336,16 @@ fn jdtls_launcher(home: &Path) -> Option<PathBuf> {
         .flatten()
         .map(|e| e.path())
         .find(|p| {
-            p.file_name()
-                .and_then(OsStr::to_str)
-                .is_some_and(|n| n.starts_with("org.eclipse.equinox.launcher_") && n.ends_with(".jar"))
+            p.file_name().and_then(OsStr::to_str).is_some_and(|n| {
+                n.starts_with("org.eclipse.equinox.launcher_") && n.ends_with(".jar")
+            })
         })
 }
 
 /// Eclipse's Java language server, started with java as its own script would.
 fn jdtls(root: &Path) -> Result<Command, String> {
-    const MISSING: &str = "no Java language server is installed; install the Java pack in Settings → Languages";
+    const MISSING: &str =
+        "no Java language server is installed; install the Java pack in Settings → Languages";
     let home = jdtls_home().ok_or(MISSING)?;
     let launcher = jdtls_launcher(&home).ok_or(MISSING)?;
     let java = installed("java").ok_or(MISSING)?;

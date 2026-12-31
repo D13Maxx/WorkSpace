@@ -45,10 +45,13 @@ const NO_TEX: &str = "No LaTeX found. Install one, for example\r\n  winget insta
 const NO_PYTHON: &str = "No Python found. Install it from python.org, then restart Workspace.";
 const NO_RUST: &str = "No Rust found. Install it from rustup.rs, then restart Workspace.";
 const NO_NODE: &str = "No Node.js found. Install it from nodejs.org, then restart Workspace.";
-const NO_JAVA: &str = "No Java found. Install the Java pack in Settings → Languages, then restart Workspace.";
+const NO_JAVA: &str =
+    "No Java found. Install the Java pack in Settings → Languages, then restart Workspace.";
 const NO_KOTLIN: &str = "No Kotlin compiler found. Install the Kotlin pack in Settings → Languages, then restart Workspace.";
-const NO_RUBY: &str = "No Ruby found. Install the Ruby pack in Settings → Languages, then restart Workspace.";
-const NO_PHP: &str = "No PHP found. Install the PHP pack in Settings → Languages, then restart Workspace.";
+const NO_RUBY: &str =
+    "No Ruby found. Install the Ruby pack in Settings → Languages, then restart Workspace.";
+const NO_PHP: &str =
+    "No PHP found. Install the PHP pack in Settings → Languages, then restart Workspace.";
 
 pub(crate) use ws_tools::find;
 
