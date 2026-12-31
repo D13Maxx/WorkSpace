@@ -277,7 +277,7 @@ export function play(bp: Blueprint, s: Scenario): Timeline {
   const note = (level: Finding["level"], text: string, ids: string[]) => notes.push({ level, area: "scale", text, parts: ids });
   const end = clock(s.seconds);
   if (came > 0 && failed / came >= 0.001 && failFrom >= 0) {
-    note("error", `${count(failed)} of ${count(came)} requests failed (${((failed / came) * 100).toFixed(1)}%), between ${clock(failFrom)} and ${clock(failTo)}.`, []);
+    note("error", `${count(failed)} of ${count(came)} requests failed (${((failed / came) * 100).toFixed(1)}%), ${failFrom === 0 && failTo >= s.seconds ? "all through the run" : `between ${clock(failFrom)} and ${clock(failTo)}`}.`, []);
   }
   if (lost >= 1) note("error", `${count(lost)} messages were lost: they were in the memory of a part that went down. A queue in front of it would have kept them.`, parts.filter((p) => p.fails).map((p) => p.id));
   const backlogs = parts.map((_, i) => i).filter((i) => peak[i] >= 1).sort((a, b) => peak[b] - peak[a]);

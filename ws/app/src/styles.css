@@ -2055,7 +2055,7 @@ button.danger {
 }
 
 .bp-results {
-  max-height: 40%;
+  max-height: 46%;
   overflow-y: auto;
   padding: 8px 12px;
   border-top: 1px solid var(--border);
@@ -2073,7 +2073,108 @@ button.danger {
   padding: 2px 8px;
 }
 
+.bp-results-bar {
+  flex-wrap: wrap;
+}
+
+.bp-results-bar select {
+  width: auto;
+  padding: 3px 8px;
+}
+
+/* Drawn here: the browser's own track turns white beside a red thumb. */
+.bp-results input[type="range"] {
+  appearance: none;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  background: linear-gradient(var(--border-strong), var(--border-strong)) center / 100% 3px no-repeat;
+}
+
+.bp-results input[type="range"]::-webkit-slider-thumb {
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+/* A finding about no one part has nowhere to go, but is still to be read. */
+.bp-findings .link-button:disabled {
+  opacity: 1;
+  cursor: default;
+}
+
+.bp-results h4 {
+  margin: 12px 0 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+/* Play, the moment, and three measures on one time axis. */
+.bp-timeline {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr) 96px;
+  align-items: center;
+  gap: 4px 12px;
+  margin-top: 8px;
+}
+
+.bp-timeline button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 2px 8px;
+}
+
+/* The thumb is 14px wide: let it reach both ends of the charts. */
+.bp-timeline input[type="range"] {
+  width: calc(100% + 14px);
+  margin: 0 -7px;
+}
+
+.bp-chart {
+  display: block;
+  width: 100%;
+  height: 32px;
+}
+
+.bp-chart path {
+  fill: none;
+  vector-effect: non-scaling-stroke;
+}
+
+.bp-chart .base {
+  stroke: var(--border);
+  stroke-width: 1;
+}
+
+.bp-chart .line {
+  stroke: var(--text);
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+}
+
+.bp-chart .playhead {
+  stroke: var(--accent);
+  stroke-width: 1.5;
+}
+
+.bp-chart .band {
+  fill: var(--hover);
+}
+
+.bp-chart-now {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
 .bp-scale {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -2102,6 +2203,17 @@ button.danger {
 
 .bp-findings li.warning {
   border-color: #e3c04a;
+}
+
+.bp-fix {
+  margin-left: 8px;
+  padding: 1px 8px;
+  font-size: 0.8rem;
+}
+
+.bp-waiting {
+  color: var(--danger);
+  font-variant-numeric: tabular-nums;
 }
 
 .bp-findings .link-button {
