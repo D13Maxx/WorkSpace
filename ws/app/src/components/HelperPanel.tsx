@@ -1,4 +1,5 @@
 import type { HelperEntry, HelperLog } from "../api";
+import { villain } from "../agents";
 import { I, Icon } from "./icons";
 import { ToolStep } from "./ToolStep";
 
@@ -85,7 +86,7 @@ export function HelperPanel({ args, log, running }: { args: string; log?: Helper
     <details className="helper-panel">
       <summary>
         <Icon d={I.chevronRight} />
-        <strong>{agent}</strong>{" "}
+        <strong title={agent}>{villain(agent)}</strong>{" "}
         <span className="muted">
           {steps} step{steps === 1 ? "" : "s"}
           {running && !log ? " · waiting" : ""}
