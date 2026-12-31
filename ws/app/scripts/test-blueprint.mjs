@@ -29,7 +29,8 @@ assert.ok(has(sim, "deploy", "api and db are single points of failure"));
 // 10× the users: the API is overloaded and drops requests.
 sim = simulate(shop, 10);
 assert.ok(has(sim, "scale", "api is overloaded"));
-assert.ok(has(sim, "scale", "needs 3 copies"));
+// Enough copies to end under 70% full, so the fix does not leave a warning behind.
+assert.ok(has(sim, "scale", "needs 4 copies"));
 assert.equal(sim.parts.api.served, 200);
 assert.ok(sim.entries[0].ok < 0.5);
 
@@ -191,5 +192,74 @@ assert.equal(parseBlueprint(blueprintText(sessions(2, true)), "s").parts[1].memo
 const statePrompt = buildPrompt(sessions(2, true), "s.blueprint", "", simulate(sessions(2, true)));
 assert.ok(statePrompt.includes("keeps state in its own memory"));
 assert.ok(statePrompt.includes("Keep every part that does not hold data stateless"));
+
+// ---- retries and timeouts
+const pay = (more = {}, set = { errorRate: 0.05 }) => ({
+  ...emptyBlueprint("pay"),
+  parts: [part("users", "users", { source: 10 }), part("api", "api", { replicas: 2 }), part("pay", "payments", set)],
+  wires: [wire("users", "api", "http"), { ...wire("api", "pay", "http"), ...more }],
+});
+assert.ok(Math.abs(simulate(pay()).entries[0].ok - 0.95) < 1e-9);
+sim = simulate(pay({ retries: 2 }));
+assert.ok(sim.entries[0].ok > 0.999);
+// Each failed call is sent again: 1 + 5% + 5% of 5%.
+assert.ok(Math.abs(sim.parts.pay.load - 10 * 1.0525) < 1e-9);
+// Retries do not rescue calls to a part that is down.
+assert.equal(simulate(pay({ retries: 5 }), 1, new Set(["pay"])).entries[0].ok, 0);
+// Giving up before the answer comes fails every call.
+sim = simulate(pay({ timeout: 0.1 }));
+assert.ok(sim.findings.some((f) => f.level === "error" && f.text.includes("api gives up on pay after 100 ms")));
+assert.equal(sim.entries[0].ok, 0);
+assert.ok(!simulate(pay({ timeout: 5 })).findings.some((f) => f.text.includes("gives up")));
+// Junk in the file is dropped, good values are kept, and text without either is unchanged.
+const wires = (list) => parseBlueprint(JSON.stringify({ version: 1, parts: [], wires: list.map((w) => ({ from: "a", to: "b", ...w })) }), "w").wires;
+assert.deepEqual(wires([{ retries: 2, timeout: 5 }, { retries: "many", timeout: -1 }, { retries: 99, timeout: "3" }, { retries: 0 }, { retries: 1.5 }]).map((w) => [w.retries, w.timeout]), [[2, 5], [undefined, undefined], [5, undefined], [undefined, undefined], [2, undefined]]);
+assert.ok(!("retries" in wires([{}])[0]) && !("timeout" in wires([{ timeout: 0 }])[0]));
+assert.equal(blueprintText(parseBlueprint(text, "x")), text);
+
+// ---- a worker behind a queue falls behind; it does not drop
+const jobs = (copies) => ({
+  ...emptyBlueprint("jobs"),
+  parts: [part("users", "users"), part("api", "api", { replicas: 2 }), part("jobs", "queue"), part("worker", "worker", { replicas: copies })],
+  wires: [wire("users", "api", "http"), wire("api", "jobs", "message"), wire("jobs", "worker", "message")],
+});
+const late = simulate(jobs(1)).findings.find((f) => f.area === "scale" && f.level === "error");
+assert.ok(late.text.includes("worker falls behind by 30.0 jobs/s and never catches up") && late.text.includes("in jobs") && !late.text.includes("dropped"));
+// Fed straight from a service, the work piles up in the worker's own memory.
+const direct = { ...jobs(1), parts: jobs(1).parts.filter((p) => p.id !== "jobs"), wires: [wire("users", "api", "http"), wire("api", "worker", "event")] };
+assert.ok(simulate(direct).findings.some((f) => f.text.includes("in its own memory")));
+
+// ---- fixes: each says what it does, and its finding is gone afterwards
+const fix = (bp, scale, label) => {
+  const f = simulate(bp, scale).findings.find((x) => x.fix?.label === label);
+  assert.ok(f, `no "${label}" in: ${simulate(bp, scale).findings.map((x) => x.fix?.label ?? "-").join(", ")}`);
+  const next = f.fix.apply(bp);
+  assert.ok(!simulate(next, scale).findings.some((x) => x.text === f.text), `"${label}" left its finding`);
+  return next;
+};
+assert.equal(fix(shop, 10, "Run 4 copies").parts[1].set.replicas, 4);
+assert.ok(!simulate(fix(jobs(1), 1, "Run 4 copies")).findings.some((f) => f.area === "scale" && f.level !== "info"));
+fix(jobs(3), 1, "Run 4 copies"); // 83% full
+assert.equal(fix(shop, 1, "Run 2 copies of api").parts[1].set.replicas, 2);
+assert.equal(fix(pay(), 1, "Retry 2 times").wires[1].retries, 2);
+assert.equal(fix(sessions(3, true), 1, "Keep it in db").parts[1].memory, undefined);
+assert.equal(fix(broken, 1, "Use SQL query").wires[3].kind, "sql");
+assert.equal(fix(typo, 1, "Remove wire").wires.length, 0);
+assert.equal(fix({ ...shop, wires: [...shop.wires, wire("api", "api", "http")] }, 1, "Remove wire").wires.length, 2);
+// More copies are not the answer for data, memory, or what someone else runs.
+const copies = (bp, scale = 1) => simulate(bp, scale).findings.filter((f) => f.fix?.label.includes("copies")).flatMap((f) => f.parts);
+assert.ok(!copies({ ...shop, parts: shop.parts.map((p) => (p.id === "api" ? { ...p, set: { capacity: 0, replicas: 2 } } : p)) }, 10).includes("db"));
+assert.deepEqual(copies(sessions(1, true), 10), []);
+sim = simulate(pay({}, { errorRate: 0 }), 8);
+assert.ok(has(sim, "scale", "Ask its provider for a higher limit"));
+assert.ok(has(sim, "deploy", "pay is run by someone else"));
+assert.ok(!sim.findings.some((f) => f.parts.includes("pay") && /cop(y|ies)/.test(f.text)));
+// Retries are not offered when what fails is overloaded.
+assert.ok(!simulate(shop, 10).findings.some((f) => f.fix?.label.startsWith("Retry")));
+
+// The agent is told, and told that a retry must be safe.
+const retryPrompt = buildPrompt(pay({ retries: 2, timeout: 5 }), "p.blueprint", "", simulate(pay({ retries: 2, timeout: 5 })));
+assert.ok(retryPrompt.includes("retries up to 2 times") && retryPrompt.includes("gives up after 5 s") && retryPrompt.includes("safe to repeat"));
+assert.ok(!buildPrompt(pay(), "p.blueprint", "", simulate(pay())).includes("safe to repeat"));
 
 console.log("blueprint model: ok");

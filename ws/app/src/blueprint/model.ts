@@ -152,7 +152,20 @@ export interface Wire {
   op?: string;
   /** What it sends, comma separated, checked against what that operation takes. */
   sends?: string;
+  /** How many times a failed call is sent again (1 to 5); only where the caller waits. */
+  retries?: number;
+  /** Seconds the caller waits for an answer, over the usual 30. */
+  timeout?: number;
 }
+
+export const MAX_RETRIES = 5;
+/** What most gateways and browsers wait, in seconds. */
+export const TIMEOUT = 30;
+export const retriesOf = (w: Wire, c: ConnectorType | undefined) => (c?.sync ? (w.retries ?? 0) : 0);
+/** How long the caller waits, ms. */
+export const timeoutOf = (w: Wire) => (w.timeout ?? TIMEOUT) * 1000;
+/** The wait before retry `k` (from 0), ms: 1 s, then twice as long each time. */
+export const retryWait = (k: number) => 1000 * 2 ** k;
 
 export interface Blueprint {
   version: 1;
@@ -206,9 +219,11 @@ export function parseBlueprint(text: string, name: string): Blueprint {
   });
   const wires = raw.wires.map((w, i) => {
     if (typeof w?.from !== "string" || typeof w.to !== "string") throw new Error(`Wire ${i + 1} needs a "from" and a "to".`);
-    const { op, sends, ...v } = w;
+    const { op, sends, retries, timeout, ...v } = w;
     const word = (x: unknown) => (typeof x === "string" && x.trim() ? x.trim() : undefined);
-    return { ...v, id: w.id ?? `${w.from}-${w.to}-${i}`, kind: w.kind ?? "http", calls: w.calls ?? 1, notes: w.notes ?? "", ...only("op", word(op)), ...only("sends", word(sends)) };
+    const num = (x: unknown, max: number) => (typeof x === "number" && x > 0 ? Math.min(max, x) : undefined);
+    const again = num(retries, MAX_RETRIES);
+    return { ...v, id: w.id ?? `${w.from}-${w.to}-${i}`, kind: w.kind ?? "http", calls: w.calls ?? 1, notes: w.notes ?? "", ...only("op", word(op)), ...only("sends", word(sends)), ...only("retries", again && Math.ceil(again)), ...only("timeout", num(timeout, 3600)) };
   });
   const customParts = (Array.isArray(raw.customParts) ? raw.customParts : []).map(({ contract, ...t }) => ({ ...t, ...only("contract", normaliseContract(contract)) }));
   const { sandbox, ...base } = rest;
@@ -405,6 +420,14 @@ export interface Finding {
   area: "bug" | "scale" | "deploy";
   text: string;
   parts: string[];
+  /** The one clear change that answers it, if there is one. */
+  fix?: Fix;
+}
+
+export interface Fix {
+  /** What it does: "Run 4 copies". */
+  label: string;
+  apply: (bp: Blueprint) => Blueprint;
 }
 
 export interface Entry {
@@ -423,20 +446,19 @@ export interface SimResult {
   headroom: { scale: number; part: string } | null;
 }
 
-/** Steady-state flow: load through every part, then latency and success back up. */
-function flow(bp: Blueprint, scale: number, down: Set<string>) {
-  const ids = new Set(bp.parts.map((p) => p.id));
-  const kinds = new Map(connectorTypes(bp).map((c) => [c.id, c]));
-  const wires = bp.wires.filter((w) => ids.has(w.from) && ids.has(w.to) && w.from !== w.to);
+/** The drawing as a graph: its usable wires both ways, and its parts callers
+ *  first; parts on a loop come last. */
+export function graph(bp: Blueprint) {
   const byId = new Map(bp.parts.map((p) => [p.id, p]));
+  const kinds = new Map(connectorTypes(bp).map((c) => [c.id, c]));
+  const wires = bp.wires.filter((w) => byId.has(w.from) && byId.has(w.to) && w.from !== w.to);
   const out = new Map<string, Wire[]>();
   const into = new Map<string, Wire[]>();
   for (const w of wires) {
     (out.get(w.from) ?? out.set(w.from, []).get(w.from)!).push(w);
     (into.get(w.to) ?? into.set(w.to, []).get(w.to)!).push(w);
   }
-
-  // Kahn's order; parts on a loop come last, fed only by what came before.
+  // Kahn's order.
   const order: string[] = [];
   const left = new Map(bp.parts.map((p) => [p.id, into.get(p.id)?.length ?? 0]));
   const ready = bp.parts.filter((p) => left.get(p.id) === 0).map((p) => p.id);
@@ -448,8 +470,54 @@ function flow(bp: Blueprint, scale: number, down: Set<string>) {
       if (left.get(w.to) === 0) ready.push(w.to);
     }
   }
-  const looped = bp.parts.map((p) => p.id).filter((id) => !order.includes(id));
-  order.push(...looped);
+  const placed = new Set(order);
+  order.push(...bp.parts.map((p) => p.id).filter((id) => !placed.has(id)));
+  return { wires, order, out, into, kinds, byId };
+}
+
+/** Whether what is sent over `w` waits at the sender until it is taken: a
+ *  message from a part that holds data, as a queue does. Other messages wait
+ *  in the receiver's memory. */
+export const heldBySender = (bp: Blueprint, w: Wire): boolean => {
+  const from = bp.parts.find((p) => p.id === w.from);
+  return !!from && !connectorTypes(bp).find((c) => c.id === w.kind)?.sync && typeOf(bp, from).stateful;
+};
+
+/** Share of calls that succeed in the end when each try does with odds `ok`. */
+const withRetries = (ok: number, retries: number) => (retries ? 1 - (1 - ok) ** (retries + 1) : ok);
+/** Tries per call, on average. */
+const tries = (ok: number, retries: number) => {
+  let n = 1;
+  for (let k = 1; k <= retries; k++) n += (1 - ok) ** k;
+  return n;
+};
+/** Time spent between tries, on average, ms. */
+export const retryDelay = (ok: number, retries: number) => {
+  let t = 0;
+  for (let k = 0; k < retries; k++) t += (1 - ok) ** (k + 1) * retryWait(k);
+  return t;
+};
+
+/** Steady-state flow: load through every part, then latency and success back up. */
+function flow(bp: Blueprint, scale: number, down: Set<string>) {
+  const g = graph(bp);
+  const { order, out, into, kinds, byId } = g;
+
+  // How often each part answers when nothing is overloaded or down: only its
+  // own random failures and those it waits on. That is what a retry can rescue.
+  const odds = new Map<string, number>();
+  const oddsOf = (id: string): number => {
+    const known = odds.get(id);
+    if (known !== undefined) return known;
+    odds.set(id, 1); // a loop back counts as nothing
+    let ok = 1 - value(bp, byId.get(id)!, "errorRate");
+    for (const w of out.get(id) ?? []) {
+      const c = kinds.get(w.kind);
+      if (c?.sync) ok *= withRetries(oddsOf(w.to), retriesOf(w, c)) ** w.calls;
+    }
+    odds.set(id, ok);
+    return ok;
+  };
 
   const stats: Record<string, PartStats> = {};
   const wireLoad: Record<string, number> = {};
@@ -470,7 +538,7 @@ function flow(bp: Blueprint, scale: number, down: Set<string>) {
       total: 0,
       ok: 0,
     };
-    for (const w of out.get(id) ?? []) wireLoad[w.id] = served * w.calls;
+    for (const w of out.get(id) ?? []) wireLoad[w.id] = served * w.calls * tries(oddsOf(w.to), retriesOf(w, kinds.get(w.kind)));
   }
 
   // Latency and success, children first; a loop back counts as nothing.
@@ -488,8 +556,21 @@ function flow(bp: Blueprint, scale: number, down: Set<string>) {
       if (!c?.sync) continue;
       finish(w.to);
       if (!done.has(w.to)) continue;
-      total += w.calls * (c.latency + stats[w.to].total);
-      ok *= stats[w.to].ok ** w.calls;
+      let time = c.latency + stats[w.to].total;
+      let one = stats[w.to].ok;
+      if (w.timeout !== undefined && time > timeoutOf(w)) {
+        // An overloaded part answers some in time; a slow one, none.
+        if (Number.isFinite(time)) one = 0;
+        time = timeoutOf(w);
+      }
+      const retries = retriesOf(w, c);
+      if (retries) {
+        const free = oddsOf(w.to);
+        time = time * tries(free, retries) + retryDelay(free, retries);
+        one = free > 0 ? (one / free) * withRetries(free, retries) : 0;
+      }
+      total += w.calls * time;
+      ok *= one ** w.calls;
     }
     s.total = total;
     s.ok = ok;
@@ -501,7 +582,7 @@ function flow(bp: Blueprint, scale: number, down: Set<string>) {
   const entries: Entry[] = bp.parts
     .filter((p) => value(bp, p, "source") > 0)
     .map((p) => ({ part: p.id, rps: value(bp, p, "source") * scale, latency: stats[p.id].total, ok: stats[p.id].ok }));
-  return { stats, wireLoad, entries, wires, out, kinds, byId };
+  return { ...g, stats, wireLoad, entries };
 }
 
 /** What the sandbox measured for one part, through its probe. */
@@ -528,7 +609,7 @@ export function calibrate(bp: Blueprint, measured: Record<string, Measured>): Re
       // Measured children ran on this machine: their time already holds the network's.
       const seen = child && child.requests > 0;
       below += w.calls * (seen ? child.p50 : c.latency + stats[w.to].total);
-      okBelow *= (seen ? 1 - child.failures / child.requests : stats[w.to].ok) ** w.calls;
+      okBelow *= withRetries(seen ? 1 - child.failures / child.requests : stats[w.to].ok, retriesOf(w, c)) ** w.calls;
     }
     const ok = 1 - m.failures / m.requests;
     const errorRate = okBelow > 0 ? Math.min(1, Math.max(0, 1 - ok / okBelow)) : 0;
@@ -539,21 +620,31 @@ export function calibrate(bp: Blueprint, measured: Record<string, Measured>): Re
 
 /** Run the blueprint at `scale` times its load, with the `down` parts failed. */
 export function simulate(bp: Blueprint, scale = 1, down: Set<string> = new Set()): SimResult {
-  const { stats, wireLoad, entries, wires, out, kinds, byId } = flow(bp, scale, down);
+  const { stats, wireLoad, entries, wires, out, into, kinds, byId } = flow(bp, scale, down);
   const findings: Finding[] = [];
   const name = (id: string) => byId.get(id)?.label || id;
-  const add = (level: Finding["level"], area: Finding["area"], text: string, parts: string[]) =>
-    findings.push({ level, area, text, parts });
+  const add = (level: Finding["level"], area: Finding["area"], text: string, parts: string[], fix?: Fix) =>
+    findings.push({ level, area, text, parts, ...(fix ? { fix } : {}) });
+  /** Whether another copy just helps: it holds nothing of its own, and is yours to run. */
+  const copyable = (p: Part) => !p.memory && !typeOf(bp, p).stateful && !hostedBy(typeOf(bp, p)) && value(bp, p, "source") === 0;
+  const removeWire = (id: string): Fix => ({ label: "Remove wire", apply: (b) => ({ ...b, wires: b.wires.filter((w) => w.id !== id) }) });
+  /** Change the wire to `kind`, if both its ends allow it. */
+  const useKind = (w: Wire, kind: string | undefined): Fix | undefined => {
+    const to = typeOf(bp, byId.get(w.to)!);
+    const from = typeOf(bp, byId.get(w.from)!).ports?.find((x) => x.id === w.fromPort)?.kind ?? "*";
+    if (!kind || !kinds.has(kind) || !takes(to, w.toPort, kind) || (from !== "*" && from !== kind)) return undefined;
+    return { label: `Use ${kinds.get(kind)!.name}`, apply: (b) => ({ ...b, wires: b.wires.map((x) => (x.id === w.id ? { ...x, kind } : x)) }) };
+  };
 
   // ---- bugs: wiring that cannot work
   for (const w of bp.wires) {
     if (!byId.has(w.from) || !byId.has(w.to)) {
       const missing = byId.has(w.from) ? w.to : w.from;
-      add("error", "bug", `A wire from "${w.from}" to "${w.to}" names a part that is not in this blueprint ("${missing}").`, [w.from, w.to].filter((id) => byId.has(id)));
+      add("error", "bug", `A wire from "${w.from}" to "${w.to}" names a part that is not in this blueprint ("${missing}").`, [w.from, w.to].filter((id) => byId.has(id)), removeWire(w.id));
       continue;
     }
     if (w.from === w.to) {
-      add("error", "bug", `${name(w.from)} calls itself.`, [w.from]);
+      add("error", "bug", `${name(w.from)} calls itself.`, [w.from], removeWire(w.id));
       continue;
     }
     const c = kinds.get(w.kind);
@@ -570,12 +661,16 @@ export function simulate(bp: Blueprint, scale = 1, down: Set<string> = new Set()
     } else if (src.ports?.length && w.fromPort && !outPort) {
       add("error", "bug", `${name(w.from)}'s wire to ${name(w.to)} leaves from a port ${name(w.from)} no longer has.`, [w.from, w.to]);
     } else if (inPort && !takes(t, w.toPort, w.kind)) {
-      add("error", "bug", `${name(w.from)} talks to ${name(w.to)}'s "${inPort.name}" over ${c.name}, but that port takes ${kinds.get(inPort.kind)?.name ?? inPort.kind}.`, [w.from, w.to]);
+      add("error", "bug", `${name(w.from)} talks to ${name(w.to)}'s "${inPort.name}" over ${c.name}, but that port takes ${kinds.get(inPort.kind)?.name ?? inPort.kind}.`, [w.from, w.to], useKind(w, inPort.kind));
     } else if (!inPort && !accepts(t, w.kind)) {
       const list = t.accepts.map((k) => kinds.get(k)?.name ?? k).join(", ");
-      add("error", "bug", `${name(w.from)} talks to ${name(w.to)} over ${c.name}, but a ${t.name} ${list ? `only takes ${list}` : "takes no incoming calls"}.`, [w.from, w.to]);
+      add("error", "bug", `${name(w.from)} talks to ${name(w.to)} over ${c.name}, but a ${t.name} ${list ? `only takes ${list}` : "takes no incoming calls"}.`, [w.from, w.to], t.accepts.length === 1 ? useKind(w, t.accepts[0]) : undefined);
     } else if (outPort && outPort.kind !== "*" && outPort.kind !== w.kind) {
-      add("error", "bug", `${name(w.from)}'s "${outPort.name}" sends ${kinds.get(outPort.kind)?.name ?? outPort.kind}, not ${c.name}.`, [w.from, w.to]);
+      add("error", "bug", `${name(w.from)}'s "${outPort.name}" sends ${kinds.get(outPort.kind)?.name ?? outPort.kind}, not ${c.name}.`, [w.from, w.to], useKind(w, outPort.kind));
+    }
+    const answer = c.latency + stats[w.to].total;
+    if (c.sync && w.timeout !== undefined && Number.isFinite(answer) && answer > timeoutOf(w)) {
+      add("error", "bug", `${name(w.from)} gives up on ${name(w.to)} after ${ms(timeoutOf(w))}, but it takes ${ms(answer)} to answer: every call fails. Wait longer, or put the slow work behind a queue.`, [w.from, w.to]);
     }
     // The operation it calls, and what it sends, against the target's contract.
     const ops = contractOf(bp, byId.get(w.to)!)?.operations ?? [];
@@ -653,12 +748,40 @@ export function simulate(bp: Blueprint, scale = 1, down: Set<string> = new Set()
     const store = bp.wires.map((w) => (w.from === p.id ? byId.get(w.to) : undefined)).find((q) => q && typeOf(bp, q).stateful);
     const where = store ? `${name(store.id)}, which it already talks to` : "a cache or database part (an external state store)";
     const copies = Math.max(1, value(bp, p, "replicas"));
+    const fix: Fix | undefined = store && {
+      label: `Keep it in ${name(store.id)}`,
+      apply: (b) => ({ ...b, parts: b.parts.map((x) => (x.id === p.id ? { ...x, memory: undefined } : x)) }),
+    };
     if (copies > 1) {
-      add("warning", "bug", `${name(p.id)} keeps state in memory but runs ${copies} copies: a request can land on a copy that never saw it, so sessions and carts vanish at random. Keep that state in ${where}, or pin each user to one copy (sticky sessions), which still loses it when that copy restarts.`, store ? [p.id, store.id] : [p.id]);
+      add("warning", "bug", `${name(p.id)} keeps state in memory but runs ${copies} copies: a request can land on a copy that never saw it, so sessions and carts vanish at random. Keep that state in ${where}, or pin each user to one copy (sticky sessions), which still loses it when that copy restarts.`, store ? [p.id, store.id] : [p.id], fix);
     } else {
-      add("warning", "deploy", `${name(p.id)} keeps state in memory, so every restart or deploy loses it, and a second copy would not share it. Keep it in ${where}.`, store ? [p.id, store.id] : [p.id]);
+      add("warning", "deploy", `${name(p.id)} keeps state in memory, so every restart or deploy loses it, and a second copy would not share it. Keep it in ${where}.`, store ? [p.id, store.id] : [p.id], fix);
     }
   }
+
+  const runCopies = (ids: string[], n: number, label: string): Fix => ({
+    label,
+    apply: (b) => ({ ...b, parts: b.parts.map((x) => (ids.includes(x.id) ? { ...x, set: { ...x.set, replicas: n } } : x)) }),
+  });
+  /** Two retries on every waiting call, below `entry`, to a part that fails by itself: if that is enough. */
+  const retryFix = (entry: string): Fix | undefined => {
+    const flaky = new Set<string>();
+    const seen = new Set<string>();
+    const walk = (id: string) => {
+      if (seen.has(id)) return;
+      seen.add(id);
+      for (const w of out.get(id) ?? []) {
+        if (!kinds.get(w.kind)?.sync) continue;
+        if (value(bp, byId.get(w.to)!, "errorRate") > 0 && !w.retries) flaky.add(w.id);
+        walk(w.to);
+      }
+    };
+    walk(entry);
+    if (!flaky.size) return undefined;
+    const apply = (b: Blueprint) => ({ ...b, wires: b.wires.map((w) => (flaky.has(w.id) ? { ...w, retries: 2 } : w)) });
+    const after = flow(apply(bp), scale, down).entries.find((e) => e.part === entry);
+    return after && after.ok >= 0.99 ? { label: "Retry 2 times", apply } : undefined;
+  };
 
   // ---- scaling
   let worst: { id: string; u: number } | null = null;
@@ -668,10 +791,25 @@ export function simulate(bp: Blueprint, scale = 1, down: Set<string> = new Set()
     if (!worst || s.utilization > worst.u) worst = { id: p.id, u: s.utilization };
     const each = value(bp, p, "capacity");
     const copies = Math.max(1, value(bp, p, "replicas"));
+    // Enough to end under 70% full, so there is room for a spike.
+    let enough = copies;
+    while (s.load / (enough * each) >= 0.7) enough++;
+    const more = copyable(p) ? runCopies([p.id], enough, `Run ${enough} copies`) : undefined;
     if (s.utilization >= 1) {
-      add("error", "scale", `${name(p.id)} is overloaded: ${rate(s.load)} req/s against a limit of ${rate(each * copies)} (${copies} × ${rate(each)}). Requests are dropped. It needs ${Math.ceil(s.load / each)} copies, or less traffic sent its way.`, [p.id]);
+      const need = hostedBy(typeOf(bp, p))
+        ? "Ask its provider for a higher limit, send it less, or put the work behind a queue."
+        : `It needs ${enough} copies, or less traffic sent its way.`;
+      const jobs = (into.get(p.id) ?? []).filter((w) => !kinds.get(w.kind)?.sync);
+      if (jobs.length && jobs.reduce((sum, w) => sum + wireLoad[w.id], 0) > s.load * 0.999) {
+        // Nothing waits for an answer, so nothing is turned away: the work piles up.
+        const holders = [...new Set(jobs.filter((w) => heldBySender(bp, w)).map((w) => name(w.from)))];
+        const where = holders.length ? `in ${holders.join(" and ")}` : "in its own memory, which runs out";
+        add("error", "scale", `${name(p.id)} falls behind by ${rate(s.load - each * copies)} jobs/s and never catches up: ${rate(s.load)} jobs/s arrive against a limit of ${rate(each * copies)} (${copies} × ${rate(each)}), and the rest pile up ${where}. ${need}`, [p.id], more);
+      } else {
+        add("error", "scale", `${name(p.id)} is overloaded: ${rate(s.load)} req/s against a limit of ${rate(each * copies)} (${copies} × ${rate(each)}). Requests are dropped. ${need}`, [p.id], more);
+      }
     } else if (s.utilization >= 0.7) {
-      add("warning", "scale", `${name(p.id)} runs at ${Math.round(s.utilization * 100)}% of its limit: little room for a spike.`, [p.id]);
+      add("warning", "scale", `${name(p.id)} runs at ${Math.round(s.utilization * 100)}% of its limit: little room for a spike.`, [p.id], more);
     }
   }
   // Before anything saturates, every part's load grows in step with the
@@ -689,7 +827,7 @@ export function simulate(bp: Blueprint, scale = 1, down: Set<string> = new Set()
       add("warning", "deploy", `A request from ${name(e.part)} takes ${ms(e.latency)}. Stream progress, or answer first and finish the work behind a queue.`, [e.part]);
     }
     if (e.ok < 0.99 && e.ok > 0) {
-      add("warning", "deploy", `Only ${(e.ok * 100).toFixed(1)}% of requests from ${name(e.part)} succeed. Add retries or a fallback around what fails.`, [e.part]);
+      add("warning", "deploy", `Only ${(e.ok * 100).toFixed(1)}% of requests from ${name(e.part)} succeed. Add retries or a fallback around what fails.`, [e.part], retryFix(e.part));
     }
   }
   const traffic = (r: Entry[]) => r.reduce((sum, e) => sum + e.rps * e.ok, 0);
@@ -704,15 +842,20 @@ export function simulate(bp: Blueprint, scale = 1, down: Set<string> = new Set()
       continue;
     }
     const lost = base > 0 ? 1 - traffic(flow(bp, scale, new Set([...down, p.id])).entries) / base : 0;
-    if (lost >= 0.5) spof.push({ id: p.id, lost });
+    if (lost < 0.5) continue;
+    if (hostedBy(typeOf(bp, p))) {
+      add("warning", "deploy", `${name(p.id)} is run by someone else: if it goes down, ${Math.round(lost * 100)}% of requests fail. Add a fallback, or queue the work and do it later.`, [p.id]);
+    } else spof.push({ id: p.id, lost });
   }
+  const twice = spof.map((x) => x.id).filter((id) => copyable(byId.get(id)!));
+  const spare = twice.length ? runCopies(twice, 2, twice.length === spof.length ? "Run 2 copies" : `Run 2 copies of ${twice.map(name).join(", ")}`) : undefined;
   if (spof.length === 1) {
     const [{ id, lost }] = spof;
-    add("warning", "deploy", `${name(id)} is a single point of failure: if its one copy goes down, ${Math.round(lost * 100)}% of requests fail. Run 2 or more copies, or add a fallback.`, [id]);
+    add("warning", "deploy", `${name(id)} is a single point of failure: if its one copy goes down, ${Math.round(lost * 100)}% of requests fail. Run 2 or more copies, or add a fallback.`, [id], spare);
   } else if (spof.length) {
     const names = spof.map((x) => name(x.id));
     const least = Math.round(Math.min(...spof.map((x) => x.lost)) * 100);
-    add("warning", "deploy", `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]} are single points of failure: if the one copy of any of them goes down, ${least === 100 ? "every request fails" : `at least ${least}% of requests fail`}. Run 2 or more copies of each, or add fallbacks.`, spof.map((x) => x.id));
+    add("warning", "deploy", `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]} are single points of failure: if the one copy of any of them goes down, ${least === 100 ? "every request fails" : `at least ${least}% of requests fail`}. Run 2 or more copies of each, or add fallbacks.`, spof.map((x) => x.id), spare);
   }
 
   const rank = { error: 0, warning: 1, info: 2 };
@@ -786,7 +929,9 @@ export function buildPrompt(bp: Blueprint, file: string, dir: string, sim: SimRe
     const c = kinds.get(w.kind);
     const how = c ? `${c.name}, ${c.sync ? "waits for the answer" : "does not wait"}` : w.kind;
     const calls = w.op ? `, calls ${w.op}${w.sends ? ` with ${w.sends}` : ""}` : "";
-    lines.push(`- ${from} → ${to}: ${how}${calls}${w.calls !== 1 ? `, ${w.calls} calls per request` : ""}${w.notes.trim() ? ` — ${w.notes.trim()}` : ""}`);
+    const again = retriesOf(w, c) ? `, retries up to ${w.retries} times (waits 1 s before the first, then twice as long each time)` : "";
+    const limit = c?.sync && w.timeout ? `, gives up after ${w.timeout} s` : "";
+    lines.push(`- ${from} → ${to}: ${how}${calls}${again}${limit}${w.calls !== 1 ? `, ${w.calls} calls per request` : ""}${w.notes.trim() ? ` — ${w.notes.trim()}` : ""}`);
   }
   const custom = [...bp.customParts.map((t) => `- Part "${t.name}": ${t.description || "(no description)"}`), ...bp.customConnectors.map((c) => `- Connector "${c.name}": ${c.description || "(no description)"}`)];
   if (custom.length) lines.push("", "## Custom parts and connectors the user defined", ...custom);
@@ -797,6 +942,9 @@ export function buildPrompt(bp: Blueprint, file: string, dir: string, sim: SimRe
   for (const f of sim.findings) lines.push(`- ${f.level}: ${f.text}`);
   lines.push("", `The full blueprint (every number and note) is the JSON in \`${file}\`; read it if you need more detail.`);
   lines.push("", `Build every operation each part lists, with the names, inputs and outputs given, and follow its rules.`);
+  if (bp.wires.some((w) => retriesOf(w, kinds.get(w.kind)))) {
+    lines.push("", "A call that is retried can arrive twice. Make every operation behind a connection with retries safe to repeat (for example with an idempotency key), so doing it twice has the same effect as doing it once.");
+  }
   lines.push("", `Keep every part that does not hold data stateless: anything that must outlive one request (sessions, carts, work in progress) goes in a part that holds data (a database, cache or queue), so any copy can answer and a restart loses nothing. Only a part marked as keeping state in its own memory keeps it there.`);
   lines.push("", `When the code is written, update \`${file}\` in two ways and change nothing else in it:`);
   lines.push(`1. Give each entry in "parts" a "code" field with the file or folder you wrote for it, relative to the blueprint's folder (for example "code": "services/orders-api").`);
