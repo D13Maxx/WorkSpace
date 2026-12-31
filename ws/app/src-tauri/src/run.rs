@@ -1,4 +1,5 @@
-//! Compile and run one file: C, C++, Python, Rust or LaTeX.
+//! Compile and run one file: C, C++, Python, Rust, JavaScript and TypeScript,
+//! Java, Kotlin, Ruby, PHP or LaTeX.
 //!
 //! Each run gets a pseudo-terminal (ConPTY on Windows) rather than pipes, so
 //! a program that prints a prompt and reads input behaves as it would in a
@@ -44,6 +45,13 @@ const NO_TEX: &str = "No LaTeX found. Install one, for example\r\n  winget insta
 const NO_PYTHON: &str = "No Python found. Install it from python.org, then restart Workspace.";
 const NO_RUST: &str = "No Rust found. Install it from rustup.rs, then restart Workspace.";
 const NO_NODE: &str = "No Node.js found. Install it from nodejs.org, then restart Workspace.";
+const NO_JAVA: &str =
+    "No Java found. Install the Java pack in Settings → Languages, then restart Workspace.";
+const NO_KOTLIN: &str = "No Kotlin compiler found. Install the Kotlin pack in Settings → Languages, then restart Workspace.";
+const NO_RUBY: &str =
+    "No Ruby found. Install the Ruby pack in Settings → Languages, then restart Workspace.";
+const NO_PHP: &str =
+    "No PHP found. Install the PHP pack in Settings → Languages, then restart Workspace.";
 
 pub(crate) use ws_tools::find;
 
@@ -52,6 +60,22 @@ fn step(program: PathBuf, args: &[&str]) -> Step {
         program,
         args: args.iter().map(|a| (*a).to_owned()).collect(),
     }
+}
+
+/// A step for a program that may be a .bat or .cmd script (kotlinc is), which
+/// Windows starts only through cmd.
+fn script(program: PathBuf, args: &[&str]) -> Step {
+    let is_script = program
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"));
+    if !is_script {
+        return step(program, args);
+    }
+    let shown = program.display().to_string();
+    let mut all = vec!["/C", shown.as_str()];
+    all.extend_from_slice(args);
+    step(PathBuf::from("cmd.exe"), &all)
 }
 
 /// The folder of the nearest `Cargo.toml` above `file`, without leaving `root`.
@@ -141,6 +165,20 @@ fn plan_with(
                 step(exe, &[]),
             ]
         }
+        // Java 11 and later run a one-file program from its source.
+        "java" => vec![step(find(&["java"]).ok_or(NO_JAVA)?, &[&src])],
+        "kt" => {
+            let jar = file.with_extension("jar").display().to_string();
+            vec![
+                script(
+                    find(&["kotlinc"]).ok_or(NO_KOTLIN)?,
+                    &[&src, "-include-runtime", "-d", &jar],
+                ),
+                step(find(&["java"]).ok_or(NO_JAVA)?, &["-jar", &jar]),
+            ]
+        }
+        "rb" => vec![step(find(&["ruby"]).ok_or(NO_RUBY)?, &[&src])],
+        "php" => vec![step(find(&["php"]).ok_or(NO_PHP)?, &[&src])],
         "tex" => {
             if let Some(tectonic) = find(&["tectonic"]) {
                 vec![step(tectonic, &[&name])]
@@ -153,7 +191,7 @@ fn plan_with(
         }
         _ => {
             return Err(format!(
-                "Workspace can run .c, .cpp, .py, .rs, .js, .ts and .tex files, not .{ext} files."
+                "Workspace can run .c, .cpp, .py, .rs, .js, .ts, .java, .kt, .rb, .php and .tex files, not .{ext} files."
             ));
         }
     };
@@ -493,6 +531,13 @@ mod tests {
         assert_eq!(py.steps, [step("/bin/python".into(), &["/p/a.py"])]);
         let ts = plan_with(root, Path::new("/p/a.ts"), installed).unwrap();
         assert_eq!(ts.steps, [step("/bin/node".into(), &["/p/a.ts"])]);
+        let java = plan_with(root, Path::new("/p/A.java"), installed).unwrap();
+        assert_eq!(java.steps, [step("/bin/java".into(), &["/p/A.java"])]);
+        let rb = plan_with(root, Path::new("/p/a.rb"), installed).unwrap();
+        assert_eq!(rb.steps, [step("/bin/ruby".into(), &["/p/a.rb"])]);
+        let kt = plan_with(root, Path::new("/p/a.kt"), installed).unwrap();
+        assert_eq!(kt.steps[0].program, Path::new("/bin/kotlinc"));
+        assert_eq!(kt.steps[1].args, ["-jar", "/p/a.jar"]);
         let tex = plan_with(root, Path::new("/p/doc/x.tex"), installed).unwrap();
         assert_eq!(tex.steps[0].args, ["x.tex"], "LaTeX runs beside its file");
         assert!(plan_with(root, Path::new("/p/a.md"), installed).is_err());
@@ -516,6 +561,14 @@ mod tests {
         assert_eq!(p.steps[0].args, ["run"]);
         let lone = plan_with(&root, &root.join("one.rs"), installed).unwrap();
         assert_eq!(lone.steps.len(), 2, "a lone file is compiled with rustc");
+    }
+
+    #[test]
+    fn a_batch_script_runs_through_cmd() {
+        let s = script(PathBuf::from(r"C:\k\kotlinc.bat"), &["a.kt"]);
+        assert_eq!(s.program, Path::new("cmd.exe"));
+        assert_eq!(s.args, ["/C", r"C:\k\kotlinc.bat", "a.kt"]);
+        assert_eq!(script("/bin/kotlinc".into(), &["a.kt"]).args, ["a.kt"]);
     }
 
     #[test]

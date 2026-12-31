@@ -112,9 +112,20 @@ export interface Thread {
 
 /** Routine calls that run without asking. */
 export interface LanguagePacks {
-  packs: { id: string; name: string; about: string; parts: { name: string; present: boolean }[] }[];
+  /** `custom`: one the user added, which they can remove. */
+  packs: { id: string; name: string; about: string; parts: { name: string; present: boolean }[]; custom: boolean }[];
   /** Whether Workspace can install them here (winget, on Windows). */
   can_install: boolean;
+}
+
+/** A language the user added: its file types, install commands and language server. */
+export interface CustomLanguage {
+  id: string;
+  name: string;
+  extensions: string[];
+  install: string[];
+  check: string;
+  server: string;
 }
 
 export interface ChatEncryption {
@@ -481,6 +492,13 @@ export const api = {
 
   /** Installs the pack's missing parts; progress arrives as language-pack-progress events. */
   installLanguagePack: (id: string) => invoke<void>("install_language_pack", { id }),
+
+  customLanguages: () => invoke<CustomLanguage[]>("custom_languages"),
+
+  /** Saves it after the user confirms its commands in a system dialog; rejects with "Not added." if they cancel. */
+  addLanguage: (language: CustomLanguage) => invoke<void>("add_language", { language }),
+
+  removeLanguage: (id: string) => invoke<void>("remove_language", { id }),
 
   /** Takes effect at the next start. */
   setChatEncryption: (encrypt: boolean) => invoke<void>("set_chat_encryption", { encrypt }),

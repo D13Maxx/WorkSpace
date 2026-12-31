@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter as _, Manager as _};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 
@@ -32,6 +32,8 @@ enum Probe {
     MsvcTools,
     /// A gdb new enough to debug with.
     Gdb,
+    /// Eclipse's jdtls, unpacked where the Java pack puts it.
+    Jdtls,
 }
 
 /// One install step: a program and its arguments. `winget`, `sh` and the like
@@ -84,6 +86,29 @@ macro_rules! winget {
 
 /// Python, by the names it goes by; Linux has only `python3`.
 const PYTHON: &[&str] = &["python", "python3", "py"];
+
+/// Eclipse's jdtls, unpacked where `bridge::jdtls_home` looks; no installer has it.
+#[cfg(windows)]
+const JDTLS: Step = (
+    "powershell",
+    &[
+        "-NoProfile",
+        "-Command",
+        "$ErrorActionPreference = 'Stop'; $d = \"$env:LOCALAPPDATA\\Programs\\jdtls\"; $f = \"$env:TEMP\\jdtls.tar.gz\"; curl.exe -fsSL -o $f https://download.eclipse.org/jdtls/snapshots/jdt-language-server-latest.tar.gz; if ($LASTEXITCODE) { exit 1 }; if (Test-Path $d) { Remove-Item -Recurse -Force $d }; New-Item -ItemType Directory -Force $d | Out-Null; & \"$env:SystemRoot\\System32\\tar.exe\" -xzf $f -C $d; if ($LASTEXITCODE) { exit 1 }; Remove-Item $f",
+    ],
+);
+
+/// Kotlin's compiler, from its GitHub release, with its bin on the user's PATH.
+/// shortcut: pinned to Kotlin 2.5.0; bump the version here for a newer compiler.
+#[cfg(windows)]
+const KOTLINC: Step = (
+    "powershell",
+    &[
+        "-NoProfile",
+        "-Command",
+        "$ErrorActionPreference = 'Stop'; $p = \"$env:LOCALAPPDATA\\Programs\"; $f = \"$env:TEMP\\kotlinc.zip\"; curl.exe -fsSL -o $f https://github.com/JetBrains/kotlin/releases/download/v2.5.0/kotlin-compiler-2.5.0.zip; if ($LASTEXITCODE) { exit 1 }; if (Test-Path \"$p\\kotlinc\") { Remove-Item -Recurse -Force \"$p\\kotlinc\" }; New-Item -ItemType Directory -Force $p | Out-Null; & \"$env:SystemRoot\\System32\\tar.exe\" -xf $f -C $p; if ($LASTEXITCODE) { exit 1 }; Remove-Item $f; $b = \"$p\\kotlinc\\bin\"; $u = [Environment]::GetEnvironmentVariable('Path', 'User'); if (-not $u) { $u = '' }; if (($u -split ';') -notcontains $b) { [Environment]::SetEnvironmentVariable('Path', ($u.TrimEnd(';') + ';' + $b).TrimStart(';'), 'User') }",
+    ],
+);
 
 #[cfg(windows)]
 const PACKS: &[Pack] = &[
@@ -223,6 +248,74 @@ const PACKS: &[Pack] = &[
         ],
     },
     Pack {
+        id: "java",
+        name: "Java",
+        about: "Run Java files and edit them with Eclipse's language server (jdtls), a 50 MB download.",
+        parts: &[
+            Part {
+                name: "Java (OpenJDK 21)",
+                probe: Probe::Program(&["javac"]),
+                steps: &[winget!("Microsoft.OpenJDK.21")],
+            },
+            Part {
+                name: "jdtls (language server)",
+                probe: Probe::Jdtls,
+                steps: &[JDTLS],
+            },
+        ],
+    },
+    Pack {
+        id: "kotlin",
+        name: "Kotlin",
+        about: "Compile and run Kotlin files. Kotlin's own language server is still a preview, so none is installed; add one under Add a language.",
+        parts: &[
+            Part {
+                name: "Java (OpenJDK 21)",
+                probe: Probe::Program(&["javac"]),
+                steps: &[winget!("Microsoft.OpenJDK.21")],
+            },
+            Part {
+                name: "Kotlin compiler",
+                probe: Probe::Program(&["kotlinc"]),
+                steps: &[KOTLINC],
+            },
+        ],
+    },
+    Pack {
+        id: "ruby",
+        name: "Ruby",
+        about: "Run Ruby files and edit them with ruby-lsp.",
+        parts: &[
+            Part {
+                name: "Ruby (with DevKit)",
+                probe: Probe::Program(&["ruby"]),
+                steps: &[winget!("RubyInstallerTeam.RubyWithDevKit.3.4")],
+            },
+            Part {
+                name: "ruby-lsp (language server)",
+                probe: Probe::Program(&["ruby-lsp"]),
+                steps: &[("gem", &["install", "ruby-lsp"])],
+            },
+        ],
+    },
+    Pack {
+        id: "php",
+        name: "PHP",
+        about: "Run PHP files and edit them with Intelephense, which needs Core's Node.js.",
+        parts: &[
+            Part {
+                name: "PHP",
+                probe: Probe::Program(&["php"]),
+                steps: &[winget!("PHP.PHP.8.4")],
+            },
+            Part {
+                name: "Intelephense (language server)",
+                probe: Probe::Program(&["intelephense"]),
+                steps: &[("npm", &["install", "--global", "intelephense"])],
+            },
+        ],
+    },
+    Pack {
         id: "latex",
         name: "LaTeX",
         about: "Build .tex files into PDFs with MiKTeX.",
@@ -266,6 +359,28 @@ macro_rules! npm_user {
         )
     };
 }
+
+/// Eclipse's jdtls, unpacked where `bridge::jdtls_home` looks; apt has none.
+#[cfg(not(windows))]
+const JDTLS: Step = (
+    "sh",
+    &[
+        "-c",
+        "set -e; d=\"$HOME/.local/share/jdtls\"; f=$(mktemp); curl -fsSL -o \"$f\" https://download.eclipse.org/jdtls/snapshots/jdt-language-server-latest.tar.gz || wget -qO \"$f\" https://download.eclipse.org/jdtls/snapshots/jdt-language-server-latest.tar.gz; rm -rf \"$d\"; mkdir -p \"$d\"; tar -xzf \"$f\" -C \"$d\"; rm -f \"$f\"",
+    ],
+);
+
+/// Kotlin's compiler, from its GitHub release, linked into ~/.local/bin; the
+/// JDK's jar unpacks it, so unzip is not needed.
+/// shortcut: pinned to Kotlin 2.5.0; bump the version here for a newer compiler.
+#[cfg(not(windows))]
+const KOTLINC: Step = (
+    "sh",
+    &[
+        "-c",
+        "set -e; d=\"$HOME/.local/share\"; u=https://github.com/JetBrains/kotlin/releases/download/v2.5.0/kotlin-compiler-2.5.0.zip; f=$(mktemp); curl -fsSL -o \"$f\" \"$u\" || wget -qO \"$f\" \"$u\"; rm -rf \"$d/kotlinc\"; mkdir -p \"$d\" \"$HOME/.local/bin\"; cd \"$d\"; jar xf \"$f\"; rm -f \"$f\"; chmod +x kotlinc/bin/*; ln -sf \"$d/kotlinc/bin/kotlinc\" \"$d/kotlinc/bin/kotlin\" \"$HOME/.local/bin/\"",
+    ],
+);
 
 #[cfg(not(windows))]
 const PACKS: &[Pack] = &[
@@ -388,6 +503,80 @@ const PACKS: &[Pack] = &[
         ],
     },
     Pack {
+        id: "java",
+        name: "Java",
+        about: "Run Java files and edit them with Eclipse's language server (jdtls), a 50 MB download.",
+        parts: &[
+            Part {
+                name: "Java (OpenJDK 21)",
+                probe: Probe::Program(&["javac"]),
+                steps: &[apt!("openjdk-21-jdk-headless")],
+            },
+            Part {
+                name: "jdtls (language server)",
+                probe: Probe::Jdtls,
+                steps: &[JDTLS],
+            },
+        ],
+    },
+    Pack {
+        id: "kotlin",
+        name: "Kotlin",
+        about: "Compile and run Kotlin files. Kotlin's own language server is still a preview, so none is installed; add one under Add a language.",
+        parts: &[
+            Part {
+                name: "Java (OpenJDK 21)",
+                probe: Probe::Program(&["javac"]),
+                steps: &[apt!("openjdk-21-jdk-headless")],
+            },
+            Part {
+                name: "Kotlin compiler",
+                probe: Probe::Program(&["kotlinc"]),
+                steps: &[KOTLINC],
+            },
+        ],
+    },
+    Pack {
+        id: "ruby",
+        name: "Ruby",
+        about: "Run Ruby files and edit them with ruby-lsp.",
+        parts: &[
+            Part {
+                name: "Ruby",
+                probe: Probe::Program(&["ruby"]),
+                steps: &[apt!("ruby-full build-essential")],
+            },
+            Part {
+                name: "ruby-lsp (language server)",
+                probe: Probe::Program(&["ruby-lsp"]),
+                steps: &[(
+                    "sh",
+                    &[
+                        "-c",
+                        "gem install --user-install --bindir \"$HOME/.local/bin\" ruby-lsp",
+                    ],
+                )],
+            },
+        ],
+    },
+    Pack {
+        id: "php",
+        name: "PHP",
+        about: "Run PHP files and edit them with Intelephense, which needs Core's Node.js.",
+        parts: &[
+            Part {
+                name: "PHP",
+                probe: Probe::Program(&["php"]),
+                steps: &[apt!("php-cli")],
+            },
+            Part {
+                name: "Intelephense (language server)",
+                probe: Probe::Program(&["intelephense"]),
+                steps: &[npm_user!("intelephense")],
+            },
+        ],
+    },
+    Pack {
         id: "latex",
         name: "LaTeX",
         about: "Build .tex files into PDFs with TeX Live.",
@@ -458,13 +647,16 @@ impl Search {
         } else {
             &[""]
         };
-        names.iter().find_map(|name| {
-            std::env::split_paths(&self.path).find_map(|dir| {
-                exts.iter()
-                    .map(|ext| dir.join(format!("{name}{ext}")))
-                    .find(|p| p.is_file())
+        names
+            .iter()
+            .find_map(|name| {
+                std::env::split_paths(&self.path).find_map(|dir| {
+                    exts.iter()
+                        .map(|ext| dir.join(format!("{name}{ext}")))
+                        .find(|p| p.is_file())
+                })
             })
-        })
+            .or_else(|| names.contains(&"winget").then(winget_alias).flatten())
     }
 
     fn command(&self, program: &Path) -> tokio::process::Command {
@@ -488,6 +680,7 @@ impl Search {
         match probe {
             Probe::Program(names) => self.find(names).is_some(),
             Probe::Gdb => crate::bridge::newest_gdb(std::ffi::OsStr::new(&self.path)).is_some(),
+            Probe::Jdtls => crate::bridge::jdtls_home().is_some(),
             Probe::PythonModule(module) => match self.find(PYTHON) {
                 Some(python) => self
                     .quietly_succeeds(&python, &["-c", &format!("import {module}")])
@@ -527,6 +720,18 @@ impl Search {
             }
         }
     }
+}
+
+/// winget lives only as an app alias in WindowsApps, a folder the search
+/// skips (its python is a Store stand-in), and an alias is a link that
+/// `is_file` cannot follow: look for the link itself.
+fn winget_alias() -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let alias =
+        PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Microsoft\WindowsApps\winget.exe");
+    std::fs::symlink_metadata(&alias).is_ok().then_some(alias)
 }
 
 /// A command that opens no console window of its own, which a GUI app's
@@ -573,6 +778,8 @@ pub struct PackStatus {
     pub name: String,
     pub about: String,
     pub parts: Vec<PartStatus>,
+    /// One the user added (see `CustomLanguage`), which they can remove.
+    pub custom: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -584,7 +791,7 @@ pub struct Packs {
 
 /// Every pack, and which of its parts are here.
 #[tauri::command]
-pub async fn language_packs() -> Packs {
+pub async fn language_packs(app: AppHandle) -> Packs {
     let search = Search::now().await;
     let mut packs = Vec::with_capacity(PACKS.len());
     for pack in PACKS {
@@ -600,6 +807,24 @@ pub async fn language_packs() -> Packs {
             name: pack.name.to_owned(),
             about: pack.about.to_owned(),
             parts,
+            custom: false,
+        });
+    }
+    for lang in read_custom(&app) {
+        let present = custom_present(&search, &lang);
+        let mut about = format!(".{} files", lang.extensions.join(", ."));
+        if !lang.server.is_empty() {
+            about.push_str(&format!("; language server: {}", lang.server));
+        }
+        packs.push(PackStatus {
+            parts: vec![PartStatus {
+                name: lang.name.clone(),
+                present,
+            }],
+            id: lang.id,
+            name: lang.name,
+            about,
+            custom: true,
         });
     }
     Packs {
@@ -632,12 +857,48 @@ fn readable(raw: &str) -> Option<String> {
 }
 
 /// Install a pack's missing parts in order, telling the UI as it goes
-/// (`language-pack-progress`). Parts already here are skipped.
+/// (`language-pack-progress`). Parts already here are skipped. A language the
+/// user added runs its own commands, once, unless its program is here.
 ///
 /// # Errors
 /// Installing is not possible here, the pack is unknown, or a step fails.
 #[tauri::command]
 pub async fn install_language_pack(app: AppHandle, id: String) -> Result<(), String> {
+    let say = |line: String| {
+        let _ = app.emit(
+            "language-pack-progress",
+            Progress {
+                pack: id.clone(),
+                line,
+            },
+        );
+    };
+    if let Some(lang) = read_custom(&app).into_iter().find(|l| l.id == id) {
+        let search = Search::now().await;
+        if custom_present(&search, &lang) {
+            return Ok(());
+        }
+        if lang.install.is_empty() {
+            return Err(format!(
+                "{} has no install commands: install it yourself, then restart Workspace",
+                lang.name
+            ));
+        }
+        let shell: (&str, &str) = if cfg!(windows) {
+            ("cmd", "/C")
+        } else {
+            ("sh", "-c")
+        };
+        let exe = search
+            .find(&[shell.0])
+            .ok_or_else(|| format!("{} was not found to run the commands", shell.0))?;
+        say(format!("Installing {}…", lang.name));
+        for line in &lang.install {
+            run_step(&search, &exe, shell.0, &[shell.1, line], &lang.name, &say).await?;
+        }
+        say(format!("{} installed.", lang.name));
+        return Ok(());
+    }
     if !can_install(&Search::now().await) {
         return Err(
             "Workspace installs languages with winget on Windows and apt on Ubuntu and Debian; use your package manager here"
@@ -648,15 +909,6 @@ pub async fn install_language_pack(app: AppHandle, id: String) -> Result<(), Str
         .iter()
         .find(|p| p.id == id)
         .ok_or("no such language pack")?;
-    let say = |line: String| {
-        let _ = app.emit(
-            "language-pack-progress",
-            Progress {
-                pack: id.clone(),
-                line,
-            },
-        );
-    };
     for part in pack.parts {
         // Read again each time: the last step may have put this part's tools on PATH.
         let search = Search::now().await;
@@ -676,54 +928,267 @@ pub async fn install_language_pack(app: AppHandle, id: String) -> Result<(), Str
                     part.name
                 ));
             };
-            let mut child = search
-                .command(&exe)
-                .args(*args)
-                .spawn()
-                .map_err(|e| format!("could not start {program}: {e}"))?;
-            let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
-                return Err(format!("{program} gave no output to read"));
-            };
-            let mut out = BufReader::new(out).lines();
-            let mut err = BufReader::new(err).lines();
-            let (mut out_done, mut err_done) = (false, false);
-            while !(out_done && err_done) {
-                tokio::select! {
-                    line = out.next_line(), if !out_done => match line {
-                        Ok(Some(l)) => { if let Some(l) = readable(&l) { say(l); } }
-                        _ => out_done = true,
-                    },
-                    line = err.next_line(), if !err_done => match line {
-                        Ok(Some(l)) => { if let Some(l) = readable(&l) { say(l); } }
-                        _ => err_done = true,
-                    },
-                }
-            }
-            let status = child.wait().await.map_err(|e| e.to_string())?;
-            // winget's "already installed" and "no newer version" are fine.
-            let fine = status.success()
-                || (*program == "winget"
-                    && matches!(status.code(), Some(-1_978_335_189 | -1_978_335_135)));
-            // pkexec's codes when its password prompt is closed or refused.
-            if *program == "pkexec" && matches!(status.code(), Some(126 | 127)) {
-                return Err(format!(
-                    "{} was not installed: the password prompt was closed",
-                    part.name
-                ));
-            }
-            if !fine {
-                return Err(format!(
-                    "installing {} failed: {program} exited with {}",
-                    part.name,
-                    status
-                        .code()
-                        .map_or_else(|| "no code".to_owned(), |c| format!("code {c}"))
-                ));
-            }
+            run_step(&search, &exe, program, args, part.name, &say).await?;
         }
         say(format!("{} installed.", part.name));
     }
     Ok(())
+}
+
+/// Run one install step, passing its output to `say` line by line.
+async fn run_step(
+    search: &Search,
+    exe: &Path,
+    program: &str,
+    args: &[&str],
+    part: &str,
+    say: &impl Fn(String),
+) -> Result<(), String> {
+    let mut child = search
+        .command(exe)
+        .args(args)
+        .spawn()
+        .map_err(|e| format!("could not start {program}: {e}"))?;
+    let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
+        return Err(format!("{program} gave no output to read"));
+    };
+    let mut out = BufReader::new(out).lines();
+    let mut err = BufReader::new(err).lines();
+    let (mut out_done, mut err_done) = (false, false);
+    while !(out_done && err_done) {
+        tokio::select! {
+            line = out.next_line(), if !out_done => match line {
+                Ok(Some(l)) => { if let Some(l) = readable(&l) { say(l); } }
+                _ => out_done = true,
+            },
+            line = err.next_line(), if !err_done => match line {
+                Ok(Some(l)) => { if let Some(l) = readable(&l) { say(l); } }
+                _ => err_done = true,
+            },
+        }
+    }
+    let status = child.wait().await.map_err(|e| e.to_string())?;
+    // winget's "already installed" and "no newer version" are fine.
+    let fine = status.success()
+        || (program == "winget" && matches!(status.code(), Some(-1_978_335_189 | -1_978_335_135)));
+    // pkexec's codes when its password prompt is closed or refused.
+    if program == "pkexec" && matches!(status.code(), Some(126 | 127)) {
+        return Err(format!(
+            "{part} was not installed: the password prompt was closed"
+        ));
+    }
+    if fine {
+        Ok(())
+    } else {
+        Err(format!(
+            "installing {part} failed: {program} exited with {}",
+            status
+                .code()
+                .map_or_else(|| "no code".to_owned(), |c| format!("code {c}"))
+        ))
+    }
+}
+
+/// A language the user added in Settings → Languages: the commands that
+/// install it and the language server for its files. Kept in languages.json.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomLanguage {
+    pub id: String,
+    pub name: String,
+    /// File types, without the dot, lowercase.
+    pub extensions: Vec<String>,
+    /// Shell command lines (cmd on Windows, sh elsewhere), run in order.
+    pub install: Vec<String>,
+    /// A program whose presence means it is installed.
+    pub check: String,
+    /// The language server's command line; empty for none.
+    pub server: String,
+}
+
+fn custom_file(app: &AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|d| d.join("languages.json"))
+}
+
+fn read_custom(app: &AppHandle) -> Vec<CustomLanguage> {
+    custom_file(app)
+        .and_then(|f| std::fs::read(f).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn write_custom(app: &AppHandle, list: &[CustomLanguage]) -> Result<(), String> {
+    let file = custom_file(app).ok_or("no folder for Workspace's settings")?;
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let text = serde_json::to_vec_pretty(list).map_err(|e| e.to_string())?;
+    std::fs::write(file, text).map_err(|e| e.to_string())
+}
+
+/// Installed: its check program, or failing that its server, is found.
+fn custom_present(search: &Search, lang: &CustomLanguage) -> bool {
+    let program = if lang.check.is_empty() {
+        lang.server.split_whitespace().next().unwrap_or_default()
+    } else {
+        lang.check.as_str()
+    };
+    !program.is_empty() && search.find(&[program]).is_some()
+}
+
+/// A language as typed, tidied and checked; its id comes from its name.
+fn checked(lang: CustomLanguage) -> Result<CustomLanguage, String> {
+    let name = lang.name.trim().to_owned();
+    if name.is_empty() || name.chars().count() > 40 {
+        return Err("Give the language a name of up to 40 characters.".to_owned());
+    }
+    let slug: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let slug = slug
+        .split('-')
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    if slug.is_empty() {
+        return Err("The name needs a letter or a digit.".to_owned());
+    }
+    let mut extensions: Vec<String> = Vec::new();
+    for ext in &lang.extensions {
+        let ext = ext.trim().trim_start_matches('.').to_lowercase();
+        if ext.is_empty() {
+            continue;
+        }
+        if ext.len() > 12 || !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err(format!(
+                "\"{ext}\" is not a file type: use letters and digits, like rb or ex."
+            ));
+        }
+        if !extensions.contains(&ext) {
+            extensions.push(ext);
+        }
+    }
+    if extensions.is_empty() {
+        return Err("Add at least one file type, like ex.".to_owned());
+    }
+    let install: Vec<String> = lang
+        .install
+        .iter()
+        .map(|l| l.trim().to_owned())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let check = lang.check.trim().to_owned();
+    if check.split_whitespace().count() > 1 {
+        return Err("The program to check for is one name, like elixir.".to_owned());
+    }
+    let server = lang.server.split_whitespace().collect::<Vec<_>>().join(" ");
+    if check.is_empty() && server.is_empty() {
+        return Err("Say which program to check for, or a language server, so Workspace can tell it is installed.".to_owned());
+    }
+    Ok(CustomLanguage {
+        id: format!("custom-{slug}"),
+        name,
+        extensions,
+        install,
+        check,
+        server,
+    })
+}
+
+/// The languages the user added, for the editor to know their file types.
+#[tauri::command]
+pub fn custom_languages(app: AppHandle) -> Vec<CustomLanguage> {
+    read_custom(&app)
+}
+
+/// Add (or replace, by name) a language, after the user confirms in a system
+/// dialog the commands it will run: the page alone cannot make Workspace run
+/// a program.
+///
+/// # Errors
+/// The language is not valid, the user said no, or it could not be saved.
+#[tauri::command]
+pub async fn add_language(app: AppHandle, language: CustomLanguage) -> Result<(), String> {
+    use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons, MessageDialogKind};
+    let lang = checked(language)?;
+    let mut text = format!(
+        "Add {} for .{} files?",
+        lang.name,
+        lang.extensions.join(", .")
+    );
+    if !lang.install.is_empty() {
+        text.push_str("\n\nInstalling it runs:\n");
+        for line in &lang.install {
+            text.push_str(&format!("  {line}\n"));
+        }
+    }
+    if !lang.server.is_empty() {
+        text.push_str(&format!(
+            "\nIts language server starts with:\n  {}\n",
+            lang.server
+        ));
+    }
+    text.push_str("\nOnly add commands you trust: they run with your permissions.");
+    let ask = app.clone();
+    let yes = tauri::async_runtime::spawn_blocking(move || {
+        ask.dialog()
+            .message(text)
+            .title("Add a language")
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                "Add it".to_owned(),
+                "Cancel".to_owned(),
+            ))
+            .blocking_show()
+    })
+    .await
+    .unwrap_or(false);
+    if !yes {
+        return Err("Not added.".to_owned());
+    }
+    let mut list = read_custom(&app);
+    list.retain(|l| l.id != lang.id);
+    list.push(lang);
+    write_custom(&app, &list)
+}
+
+/// Forget a language the user added. What it installed stays installed.
+///
+/// # Errors
+/// The list could not be saved.
+#[tauri::command]
+pub fn remove_language(app: AppHandle, id: String) -> Result<(), String> {
+    let mut list = read_custom(&app);
+    list.retain(|l| l.id != id);
+    write_custom(&app, &list)
+}
+
+/// The language server a user-added language sets for `.ext` files in
+/// `root`; None when no added language with a server covers the type.
+pub fn custom_server(
+    app: &AppHandle,
+    root: &Path,
+    ext: &str,
+) -> Option<Result<std::process::Command, String>> {
+    let lang = read_custom(app)
+        .into_iter()
+        .find(|l| !l.server.is_empty() && l.extensions.iter().any(|e| e == ext))?;
+    // shortcut: split on spaces, so no argument can hold one; quote-aware parsing if a server needs it.
+    let mut words = lang.server.split_whitespace();
+    let program = words.next()?;
+    let Some(exe) = ws_tools::find(&[program]) else {
+        return Some(Err(format!(
+            "{program}, the language server for {}, is not installed; install it in Settings → Languages, then restart Workspace",
+            lang.name
+        )));
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(words).current_dir(crate::bridge::plain(root));
+    Some(Ok(cmd))
 }
 
 /// Linux packages have no setup window to choose languages in: open the
@@ -777,6 +1242,9 @@ pub fn open_chooser(app: &AppHandle, alone: bool) -> tauri::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    // Tests may unwrap: a panic is the failure report.
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     #[test]
@@ -809,6 +1277,63 @@ mod tests {
         assert_eq!(
             PACKS[0].id, "core",
             "core comes first: the others use its Node.js"
+        );
+    }
+
+    #[test]
+    fn winget_is_found_as_its_app_alias() {
+        // Only where Windows put the alias, as it does with App Installer.
+        if let Some(alias) = winget_alias() {
+            let search = Search {
+                path: String::new(),
+            };
+            assert_eq!(search.find(&["winget"]), Some(alias));
+            assert!(can_install(&search));
+        }
+    }
+
+    #[test]
+    fn an_added_language_is_tidied_and_checked() {
+        let lang = |name: &str, exts: &[&str], check: &str, server: &str| CustomLanguage {
+            id: "ignored".to_owned(),
+            name: name.to_owned(),
+            extensions: exts.iter().map(|e| (*e).to_owned()).collect(),
+            install: vec!["  winget install Elixir  ".to_owned(), "   ".to_owned()],
+            check: check.to_owned(),
+            server: server.to_owned(),
+        };
+        let ok = checked(lang(
+            " Elixir & Erlang ",
+            &[".EX", "exs", "ex", " "],
+            "elixir",
+            "elixir-ls   --stdio",
+        ))
+        .unwrap();
+        assert_eq!(ok.id, "custom-elixir-erlang");
+        assert_eq!(ok.name, "Elixir & Erlang");
+        assert_eq!(ok.extensions, ["ex", "exs"]);
+        assert_eq!(ok.install, ["winget install Elixir"]);
+        assert_eq!(ok.server, "elixir-ls --stdio");
+        assert!(checked(lang("", &["ex"], "elixir", "")).is_err(), "a name");
+        assert!(
+            checked(lang("Elixir", &[], "elixir", "")).is_err(),
+            "a file type"
+        );
+        assert!(
+            checked(lang("Elixir", &["e x"], "elixir", "")).is_err(),
+            "a plain file type"
+        );
+        assert!(
+            checked(lang("Elixir", &["ex"], "", "")).is_err(),
+            "something to check"
+        );
+        assert!(
+            checked(lang("Elixir", &["ex"], "a b", "")).is_err(),
+            "one program"
+        );
+        assert!(
+            checked(lang("!!!", &["ex"], "elixir", "")).is_err(),
+            "a usable id"
         );
     }
 

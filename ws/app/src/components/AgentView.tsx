@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { board, workerLabels, type BoardStatus, type TeamItem, type Worker, type WorkerStatus } from "../agents";
+import { board, villain, workerLabels, type BoardStatus, type TeamItem, type Worker, type WorkerStatus } from "../agents";
 import { api, ask, type BoardEntry, type ChangedFile, type WorkerCopy } from "../api";
 import { Step } from "./HelperPanel";
 import { ToolArgs } from "./ToolArgs";
@@ -41,8 +41,8 @@ function Board({ workers, busy, onOpen }: { workers: Worker[]; busy: boolean; on
     <ul className="agent-board" aria-label="Workers">
       {board(workers, busy).map((r) => (
         <li key={r.agent}>
-          <button className="linklike" onClick={() => onOpen(r.dispatch)} title={`Open ${r.agent}'s pane`}>
-            {r.agent}
+          <button className="linklike" onClick={() => onOpen(r.dispatch)} title={`${r.agent}: open its pane`}>
+            {villain(r.agent)}
           </button>
           <span className={`agent-status board-${r.status}`} title={r.why || undefined}>
             <span className={`dot ${DOT[r.status]}`} />
@@ -89,7 +89,7 @@ export function AgentView({
   onClose: () => void;
 }) {
   const [tab, setTab] = useState<"team" | "board" | "workers">("team");
-  const labels = workerLabels(workers);
+  const labels = new Map([...workerLabels(workers)].map(([d, l]) => [d, villain(l)]));
   const openPane = (dispatch: string) => {
     setTab("workers");
     // After the grid renders.
@@ -180,7 +180,7 @@ function SharedBoard({ entries }: { entries: BoardEntry[] }) {
           <dt>
             <code>{e.key}</code>
             <span className="muted">
-              {e.author === "lead" ? "Lead" : e.author} · version {e.version}
+              {villain(e.author)} · version {e.version}
             </span>
           </dt>
           <dd>
@@ -238,12 +238,12 @@ function TeamChat({
           <header>
             {m.dispatch ? (
               <button className="linklike team-who" onClick={() => onOpen(m.dispatch)} title="Open this worker's pane">
-                {m.from}
+                {villain(m.from)}
               </button>
             ) : (
-              <strong className="team-who">{m.from}</strong>
+              <strong className="team-who">{villain(m.from)}</strong>
             )}
-            <span className="muted">→ {m.to}</span>
+            <span className="muted">→ {villain(m.to)}</span>
             {WHAT[m.what] && <span className={`team-what ${m.what}`}>{WHAT[m.what]}</span>}
             <time className="muted" dateTime={m.at}>
               {new Date(m.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
@@ -256,7 +256,7 @@ function TeamChat({
         <Approval key={w.dispatch} worker={w} label={labels.get(w.dispatch) ?? w.agent} onAnswer={onAnswer} />
       ))}
       {questions.map((q) => (
-        <Reply key={q.callId} label="The lead asks you" text={q.text} action="Answer" onSend={(a) => onReply(q.callId, a)} />
+        <Reply key={q.callId} label="Mastermind asks you" text={q.text} action="Answer" onSend={(a) => onReply(q.callId, a)} />
       ))}
       {working.length > 0 && (
         <p className="muted team-typing">

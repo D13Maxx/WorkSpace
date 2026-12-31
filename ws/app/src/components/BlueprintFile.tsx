@@ -6,7 +6,7 @@
 // The file is plain JSON (see blueprint/model.ts), so the agent can read and
 // change it too; the view reloads when it does.
 
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import {
   Background,
   Controls,
@@ -16,6 +16,7 @@ import {
   ReactFlow,
   ReactFlowProvider,
   applyNodeChanges,
+  useNodesInitialized,
   useReactFlow,
   useUpdateNodeInternals,
   type Connection,
@@ -73,15 +74,19 @@ import {
   type Contract,
   type Finding,
   type Library,
+  MAX_RETRIES,
+  TIMEOUT,
   type Part,
-  type PartStats,
   type PartType,
   type Port,
   type Setting,
   type Tunable,
   type Wire,
 } from "../blueprint/model";
+import { copyParts, emptyHistory, pasteParts, record, redo, undo } from "../blueprint/history";
+import { play, type Moment } from "../blueprint/timeline";
 import { I, Icon } from "./icons";
+import { BlueprintRun, type Setup } from "./BlueprintRun";
 
 /** Where a blueprint file is: `path` inside the folder `root`. */
 export interface BlueprintPath {
@@ -135,9 +140,12 @@ function countUse(id: string): Record<string, number> {
 }
 
 /** How far each arrow key scrolls the canvas, in screen pixels. */
+/** Typing somewhere: keys and the clipboard belong to that field. */
+const inField = (at: EventTarget | null) => at instanceof Element && !!at.closest("input, textarea, select, [contenteditable]");
+
 const ARROWS: Record<string, [number, number] | undefined> = { ArrowLeft: [80, 0], ArrowRight: [-80, 0], ArrowUp: [0, 80], ArrowDown: [0, -80] };
 
-type PartData = { part: Part; type: PartType; stats?: PartStats; down: boolean; level?: Finding["level"] };
+type PartData = { part: Part; type: PartType; stats?: Moment; down: boolean; level?: Finding["level"] };
 type PartNodeT = Node<PartData, "part">;
 
 function PartNode({ id, data, selected }: NodeProps<PartNodeT>) {
@@ -185,6 +193,7 @@ function PartNode({ id, data, selected }: NodeProps<PartNodeT>) {
               <span>
                 {rate(stats.load)}/s · {ms(stats.latency)}
               </span>
+              {stats.waiting >= 1 && <span className="bp-waiting">{Math.round(stats.waiting).toLocaleString("en-US")} waiting</span>}
               {stats.utilization > 0 && (
                 <span className="bp-meter" aria-label={`${Math.round(stats.utilization * 100)}% of its limit`}>
                   <span style={{ width: `${Math.min(100, stats.utilization * 100)}%` }} />
@@ -283,12 +292,20 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [nonce, setNonce] = useState(0);
-  const [sel, setSel] = useState<Selection>(null);
+  // Selected on the canvas: any number of parts, and one wire.
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [pickedWire, setPickedWire] = useState<string | null>(null);
+  const pick = (parts: string[], wire: string | null = null) => {
+    setPicked(new Set(parts));
+    setPickedWire(wire);
+  };
   // The part or wire whose details are open (right-click), apart from what is selected.
   const [open, setOpen] = useState<Selection>(null);
-  // Run: the simulation drawn over the parts, at `scale` times the load, with `down` failed.
+  // Run: a scenario played over the parts, `at` seconds in, with `down` failing.
   const [running, setRunning] = useState(false);
-  const [scale, setScale] = useState(1);
+  const [setup, setSetup] = useState<Setup>({ kind: "steady", scale: 1, seconds: 120 });
+  const [at, setAt] = useState(0);
+  const [playing, setPlaying] = useState(false);
   const [down, setDown] = useState<Set<string>>(new Set());
   // The connector new wires use; null picks one the target takes.
   const [pen, setPen] = useState<string | null>(null);
@@ -305,6 +322,16 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
     onDirty?.(dirty);
   }, [dirty, onDirty]);
   const flow = useReactFlow();
+  // The parts come after the canvas: fit them once, when they are there and measured.
+  const fitted = useRef(false);
+  const measured = useNodesInitialized();
+  const empty = !bp?.parts.length;
+  useEffect(() => {
+    if (!bp || fitted.current || !(empty || measured)) return;
+    fitted.current = true;
+    if (!empty) void flow.fitView({ maxZoom: 1.2 });
+    // Only when a drawing arrives, not on every change to it.
+  }, [!bp, empty, measured, flow, nonce]);
 
   // The inventory, shared by every blueprint and window; reread when any window changes it.
   const [lib, setLib] = useState<Library>(emptyLibrary);
@@ -352,24 +379,38 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
   };
   const canvas = useRef<HTMLDivElement>(null);
 
+  // Undo steps; refs, as several changes can come before the next render.
+  const history = useRef(emptyHistory());
+  // The drawing as last read or saved, as text: undoing back to it leaves nothing to save.
+  const clean = useRef<string | null>(null);
+  /** A drawing read afresh; steps from before it no longer apply. */
+  const start = (read: Blueprint) => {
+    history.current = emptyHistory();
+    clean.current = blueprintText(read);
+    setBp(read);
+  };
+  const bpRef = useRef(bp);
+  bpRef.current = bp;
+
   useEffect(() => {
     let live = true;
     if (fileKey && saved.current === fileKey) {
       saved.current = null;
       return;
     }
+    fitted.current = false;
     setError(null);
     setDirty(false);
     if (!file) {
       // Untitled: nothing on disk yet.
-      setBp(withLibrary(parseBlueprint("", name), libRef.current));
+      start(withLibrary(parseBlueprint("", name), libRef.current));
       return;
     }
     api
       .readTextFile(file.root, file.path)
       .then((text) => {
         if (!live) return;
-        setBp(withLibrary(parseBlueprint(text, name), libRef.current));
+        start(withLibrary(parseBlueprint(text, name), libRef.current));
         written.current = text;
       })
       .catch((e) => live && setError(String(e)));
@@ -392,7 +433,8 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
       .then((text) => {
         if (!live || dirtyRef.current || text === written.current) return;
         // Text typed by hand can be half-finished: say so, keep what was drawn.
-        setBp(withLibrary(parseBlueprint(text, name), libRef.current));
+        // Undo starts over too: stepping back past their change would quietly drop it.
+        start(withLibrary(parseBlueprint(text, name), libRef.current));
         written.current = text;
         setError(null);
       })
@@ -403,24 +445,57 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
     // `fileKey` stands for `file`.
   }, [version, fileKey, name]);
 
-  const change = (f: (b: Blueprint) => Blueprint) => {
-    setBp((b) => b && f(b));
+  /** Change the drawing, as one undo step; changes with the same `key`, each within `gap` ms, share one. */
+  const change = (f: (b: Blueprint) => Blueprint, key: string | null = null, gap?: number) => {
+    const b = bpRef.current;
+    if (!b) return;
+    history.current = record(history.current, b, Date.now(), key, gap);
+    bpRef.current = f(b);
+    setBp(bpRef.current);
     setDirty(true);
+  };
+  const step = (move: typeof undo) => {
+    const moved = bpRef.current && move(history.current, bpRef.current);
+    if (!moved) return;
+    history.current = moved.history;
+    const next = withLibrary(moved.bp, libRef.current);
+    bpRef.current = next;
+    setBp(next);
+    setDirty(blueprintText(next) !== clean.current);
   };
 
   // The check the build waits on is always at the drawn load with nothing failed.
   const base = useMemo(() => bp && simulate(bp), [bp]);
-  const live = useMemo(() => (bp && running ? simulate(bp, scale, down) : base), [bp, running, scale, down, base]);
+  const steady = setup.kind === "steady";
+  const live = useMemo(() => (bp && running && steady ? simulate(bp, setup.scale, down) : base), [bp, running, steady, setup.scale, down, base]);
+  // A long run of a big drawing takes a moment: typing does not wait for it.
+  const calm = useDeferredValue(bp);
+  const run = useMemo(() => (calm && running ? play(calm, { ...setup, down }) : null), [calm, running, setup, down]);
+  const frame = run ? (run.frames.filter((f) => f.t <= at).pop() ?? run.frames[0]) : null;
+
+  /** Set the run up again and, unless it is steady, play it from the start. */
+  const setRun = (next: Setup) => {
+    const other = next.kind !== setup.kind;
+    setSetup(next);
+    if (next.seconds !== setup.seconds || other) setAt(0);
+    if (!other) return;
+    // The part an outage takes down: the busiest, until another is chosen.
+    const busiest = [...(bp?.parts ?? [])]
+      .filter((p) => !(value(bp!, p, "source") > 0))
+      .sort((a, b) => (base?.parts[b.id].utilization ?? 0) - (base?.parts[a.id].utilization ?? 0))[0];
+    setDown(new Set(next.kind === "outage" && busiest ? [busiest.id] : []));
+    setPlaying(next.kind !== "steady" && !window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  };
   const problems = base?.findings.filter((f) => f.level === "error").length ?? 0;
 
   const levels = useMemo(() => {
     const worst: Record<string, Finding["level"]> = {};
     const rank = { error: 0, warning: 1, info: 2 };
-    for (const f of running ? (live?.findings ?? []) : []) {
+    for (const f of running && steady ? (live?.findings ?? []) : []) {
       for (const id of f.parts) if (!worst[id] || rank[f.level] < rank[worst[id]]) worst[id] = f.level;
     }
     return worst;
-  }, [live, running]);
+  }, [live, running, steady]);
 
   // React Flow keeps each node's measured size on the node, so they live in
   // state and are rebuilt from the blueprint without losing it.
@@ -429,22 +504,26 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
     if (!bp) return;
     setNodes((prev) => {
       const old = new Map(prev.map((n) => [n.id, n]));
-      return bp.parts.map((p) => ({
-        ...old.get(p.id),
-        id: p.id,
-        type: "part" as const,
-        position: { x: p.x, y: p.y },
-        selected: sel?.kind === "part" && sel.id === p.id,
-        data: {
-          part: p,
-          type: typeOf(bp, p),
-          stats: running ? live?.parts[p.id] : undefined,
-          down: running && down.has(p.id),
-          level: levels[p.id] === "info" ? undefined : levels[p.id],
-        },
-      }));
+      return bp.parts.map((p) => {
+        const now = frame?.parts[p.id];
+        const use = now?.utilization ?? 0;
+        return {
+          ...old.get(p.id),
+          id: p.id,
+          type: "part" as const,
+          position: { x: p.x, y: p.y },
+          selected: picked.has(p.id),
+          data: {
+            part: p,
+            type: typeOf(bp, p),
+            stats: now,
+            down: !!now?.down,
+            level: use >= 1 ? "error" : levels[p.id] && levels[p.id] !== "info" ? levels[p.id] : use >= 0.7 ? "warning" : undefined,
+          },
+        };
+      });
     });
-  }, [bp, live, running, sel, down, levels]);
+  }, [bp, frame, picked, levels]);
 
   const kinds = useMemo(() => new Map(bp ? connectorTypes(bp).map((c) => [c.id, c]) : []), [bp]);
   // A port id the part still has; otherwise none, so React Flow draws the wire to
@@ -455,7 +534,7 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
   };
   const edges: Edge[] = (bp?.wires ?? []).map((w) => {
     const c = kinds.get(w.kind);
-    const load = live?.wires[w.id] ?? 0;
+    const load = frame?.wires[w.id] ?? 0;
     const color = c?.color ?? "#888";
     return {
       id: w.id,
@@ -463,7 +542,7 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
       target: w.to,
       sourceHandle: handle(w.from, w.fromPort),
       targetHandle: handle(w.to, w.toPort),
-      selected: sel?.kind === "wire" && sel.id === w.id,
+      selected: pickedWire === w.id,
       animated: running && load > 0,
       label: running ? `${rate(load)}/s` : (c?.name ?? w.kind) + (w.calls !== 1 ? ` ×${w.calls}` : ""),
       labelStyle: { fill: "var(--text)", fontSize: 11 },
@@ -473,38 +552,63 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
         strokeWidth: running ? 1.5 + Math.min(5, Math.log10(1 + load) * 1.5) : 2,
         strokeDasharray: c && !c.sync ? "6 4" : undefined,
       },
-      markerEnd: { type: MarkerType.ArrowClosed, color },
+      // Its own size: otherwise it grows with the line under heavy traffic.
+      markerEnd: { type: MarkerType.ArrowClosed, color, markerUnits: "userSpaceOnUse", width: 22, height: 22 },
     };
   });
 
+  // The canvas reports a part and its wires going one after the other: one step.
   const removeParts = (ids: string[]) =>
-    change((b) => ({
-      ...b,
-      parts: b.parts.filter((p) => !ids.includes(p.id)),
-      wires: b.wires.filter((w) => !ids.includes(w.from) && !ids.includes(w.to)),
-    }));
-  const removeWires = (ids: string[]) => change((b) => ({ ...b, wires: b.wires.filter((w) => !ids.includes(w.id)) }));
+    change(
+      (b) => ({
+        ...b,
+        parts: b.parts.filter((p) => !ids.includes(p.id)),
+        wires: b.wires.filter((w) => !ids.includes(w.from) && !ids.includes(w.to)),
+      }),
+      "delete",
+      100,
+    );
+  const removeWires = (ids: string[]) => change((b) => ({ ...b, wires: b.wires.filter((w) => !ids.includes(w.id)) }), "delete", 100);
+  const drag = useRef(0);
 
   const onNodesChange = (changes: NodeChange<PartNodeT>[]) => {
     setNodes((ns) => applyNodeChanges(changes, ns));
     const moved = new Map<string, { x: number; y: number }>();
     const removed: string[] = [];
+    const selects = new Map<string, boolean>();
+    let dragging = false;
     for (const c of changes) {
-      if (c.type === "position" && c.position) moved.set(c.id, c.position);
-      if (c.type === "remove") removed.push(c.id);
-      if (c.type === "select") {
-        if (c.selected) setSel({ kind: "part", id: c.id });
-        else setSel((s) => (s?.kind === "part" && s.id === c.id ? null : s));
+      if (c.type === "position" && c.position) {
+        const p = bpRef.current?.parts.find((x) => x.id === c.id);
+        // Letting go reports where the part already is: no change.
+        if (p && (p.x !== Math.round(c.position.x) || p.y !== Math.round(c.position.y))) moved.set(c.id, c.position);
+        dragging ||= !!c.dragging;
       }
+      if (c.type === "remove") removed.push(c.id);
+      if (c.type === "select") selects.set(c.id, c.selected);
+    }
+    if (selects.size) {
+      setPicked((s) => {
+        const next = new Set(s);
+        for (const [id, on] of selects) {
+          if (on) next.add(id);
+          else next.delete(id);
+        }
+        return next;
+      });
     }
     if (moved.size) {
-      change((b) => ({
-        ...b,
-        parts: b.parts.map((p) => {
-          const at = moved.get(p.id);
-          return at ? { ...p, x: Math.round(at.x), y: Math.round(at.y) } : p;
+      change(
+        (b) => ({
+          ...b,
+          parts: b.parts.map((p) => {
+            const to = moved.get(p.id);
+            return to ? { ...p, x: Math.round(to.x), y: Math.round(to.y) } : p;
+          }),
         }),
-      }));
+        dragging ? `drag:${drag.current}` : "nudge",
+        dragging ? Infinity : undefined,
+      );
     }
     if (removed.length) removeParts(removed);
   };
@@ -514,8 +618,8 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
     for (const c of changes) {
       if (c.type === "remove") removed.push(c.id);
       if (c.type === "select") {
-        if (c.selected) setSel({ kind: "wire", id: c.id });
-        else setSel((s) => (s?.kind === "wire" && s.id === c.id ? null : s));
+        if (c.selected) setPickedWire(c.id);
+        else setPickedWire((s) => (s === c.id ? null : s));
       }
     }
     if (removed.length) removeWires(removed);
@@ -536,7 +640,7 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
     const id = readableId(`${c.source}-${c.target}`, bp.wires.map((w) => w.id));
     const ends = { fromPort: c.sourceHandle ?? undefined, toPort: c.targetHandle ?? undefined };
     change((b) => ({ ...b, wires: [...b.wires, { id, from: c.source, to: c.target, kind, calls: 1, notes: "", ...ends }] }));
-    setSel({ kind: "wire", id });
+    pick([], id);
   };
 
   const addPart = (typeId: string, at?: { x: number; y: number }) => {
@@ -565,7 +669,23 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
     };
     change((b) => ({ ...b, parts: [...b.parts, p] }));
     used(typeId);
-    setSel({ kind: "part", id });
+    pick([id]);
+  };
+
+  /** Add copied parts and select them; false if the text holds none. */
+  const paste = (text: string): boolean => {
+    const added = bpRef.current && pasteParts(bpRef.current, text);
+    if (!added) return false;
+    change(() => added.bp);
+    pick(added.ids);
+    // Parts from another drawing can land out of sight.
+    const r = canvas.current?.getBoundingClientRect();
+    const seen = added.bp.parts.some((p) => {
+      const c = flow.flowToScreenPosition(p);
+      return added.ids.includes(p.id) && r && c.x > r.left && c.x < r.right && c.y > r.top && c.y < r.bottom;
+    });
+    if (!seen) requestAnimationFrame(() => void flow.fitView({ duration: 300, maxZoom: 1.2 }));
+    return true;
   };
 
   const setKind = (wire: string, kind: string) => {
@@ -575,7 +695,7 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
   /** A connector clicked: new wires use it, and so does the selected wire. */
   const pickConnector = (id: string | null) => {
     setPen(id);
-    if (id && sel?.kind === "wire") setKind(sel.id, id);
+    if (id && pickedWire) setKind(pickedWire, id);
   };
 
   // Parts and connectors are dragged from the palette with pointer events: the
@@ -593,7 +713,7 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
         if (!ghost.moved) pickConnector(ghost.type.id);
         else if (wire) {
           setKind(wire, ghost.type.id);
-          setSel({ kind: "wire", id: wire });
+          pick([], wire);
         }
       } else if (!ghost.moved) addPart(ghost.type.id);
       else if (over && canvas.current?.contains(over) && !over.closest(".bp-inventory"))
@@ -637,6 +757,7 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
       const text = blueprintText(bp);
       await api.writeTextFile(target.root, target.path, text);
       written.current = text;
+      clean.current = text;
       setDirty(false);
       setError(null);
       if (!file) saved.current = `${target.root}\n${target.path}`;
@@ -656,16 +777,49 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
         e.preventDefault();
         if (dirtyRef.current || !file) void save();
       }
+      const key = e.key.toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !typeEdit && !inField(e.target)) {
+        if (key === "z" || key === "y") {
+          e.preventDefault();
+          step(key === "y" || e.shiftKey ? redo : undo);
+        } else if (key === "d") {
+          e.preventDefault();
+          if (bp && picked.size) paste(copyParts(bp, picked));
+        }
+      }
       // Arrows scroll the canvas, except in a field or on a focused part (they move it).
-      const step = ARROWS[e.key];
-      const at = e.target;
-      if (!step || typeEdit || !(at instanceof Element) || at.closest("input, textarea, select, [contenteditable], .react-flow__node")) return;
+      const by = ARROWS[e.key];
+      const on = e.target;
+      if (!by || typeEdit || !(on instanceof Element) || inField(on) || on.closest(".react-flow__node")) return;
       e.preventDefault();
       const v = flow.getViewport();
-      void flow.setViewport({ ...v, x: v.x + step[0], y: v.y + step[1] });
+      void flow.setViewport({ ...v, x: v.x + by[0], y: v.y + by[1] });
+    };
+    // Copied parts are text on the system clipboard, so another blueprint's window can paste them.
+    const onCopy = (e: ClipboardEvent) => {
+      // Text selected in a panel is copied as text.
+      if (!bp || !picked.size || typeEdit || inField(e.target) || !window.getSelection()?.isCollapsed) return;
+      e.preventDefault();
+      e.clipboardData?.setData("text/plain", copyParts(bp, picked));
+      if (e.type === "cut") {
+        removeParts([...picked]);
+        pick([]);
+      }
+    };
+    const onPaste = (e: ClipboardEvent) => {
+      if (typeEdit || inField(e.target)) return;
+      if (paste(e.clipboardData?.getData("text/plain") ?? "")) e.preventDefault();
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("copy", onCopy);
+    window.addEventListener("cut", onCopy);
+    window.addEventListener("paste", onPaste);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("copy", onCopy);
+      window.removeEventListener("cut", onCopy);
+      window.removeEventListener("paste", onPaste);
+    };
   });
 
   const build = async () => {
@@ -718,7 +872,8 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
   const selWire = open?.kind === "wire" ? bp?.wires.find((w) => w.id === open.id) : undefined;
   const inspect = (e: React.MouseEvent, kind: "part" | "wire", id: string) => {
     e.preventDefault();
-    setSel({ kind, id });
+    if (kind === "wire") pick([], id);
+    else pick([id]);
     setOpen({ kind, id });
   };
 
@@ -742,6 +897,12 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
   const actions = (
     <>
       {dirty && <span className="muted unsaved">unsaved</span>}
+      <button className="icon-button" onClick={() => step(undo)} disabled={!history.current.past.length} aria-label="Undo" title="Undo (Ctrl+Z)">
+        <Icon d={I.undo} />
+      </button>
+      <button className="icon-button" onClick={() => step(redo)} disabled={!history.current.future.length} aria-label="Redo" title="Redo (Ctrl+Y)">
+        <Icon d={I.redo} />
+      </button>
       <button
         onClick={() => file && onSource?.(file)}
         disabled={!file}
@@ -754,6 +915,11 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
         onClick={() => {
           setRunning(!running);
           setDown(new Set());
+          setSetup({ kind: "steady", scale: 1, seconds: setup.seconds });
+          setAt(0);
+          setPlaying(false);
+          // The results take part of the canvas: keep the whole drawing in what is left.
+          requestAnimationFrame(() => requestAnimationFrame(() => void flow.fitView({ duration: 200, maxZoom: 1.2 })));
         }}
         disabled={!bp}
         title="Simulate traffic through the blueprint to find bugs, bottlenecks and deployment risks"
@@ -815,6 +981,8 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
               onNodesChange={onNodesChange}
               onEdgesChange={onEdgesChange}
               onConnect={onConnect}
+              onNodeDragStart={() => drag.current++}
+              onSelectionDragStart={() => drag.current++}
               onNodeContextMenu={(e, n) => inspect(e, "part", n.id)}
               onEdgeContextMenu={(e, w) => inspect(e, "wire", w.id)}
               onPaneContextMenu={(e) => e.preventDefault()}
@@ -828,7 +996,6 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
               isValidConnection={(c) => c.source !== c.target}
               deleteKeyCode={["Delete", "Backspace"]}
               colorMode="dark"
-              fitView
               fitViewOptions={{ maxZoom: 1.2 }}
             >
               <Background gap={16} />
@@ -839,16 +1006,26 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
                 Drag parts here from the left (or click one). Then drag from a part&apos;s right dot to
                 another part&apos;s left dot to connect them, and press Run. Right-click a part or wire
                 for its details. Scroll with the wheel, arrows or two fingers; zoom with Ctrl+wheel or a pinch.
+                Shift+drag selects several; Ctrl+C and Ctrl+V copy them, and Ctrl+Z undoes.
               </p>
             )}
-            {running && live && (
-              <Results
+            {running && live && run && frame && (
+              <BlueprintRun
                 bp={bp}
                 sim={live}
-                scale={scale}
-                onScale={setScale}
+                run={run}
+                frame={frame}
+                setup={setup}
+                onSetup={setRun}
+                down={down}
+                onDown={(ids) => setDown(new Set(ids))}
+                at={at}
+                onAt={setAt}
+                playing={playing}
+                onPlaying={setPlaying}
+                onFix={(fix) => change(fix.apply)}
                 onPick={(id) => {
-                  setSel({ kind: "part", id });
+                  pick([id]);
                   setOpen({ kind: "part", id });
                   void flow.fitView({ nodes: [{ id }], duration: 300, maxZoom: 1.2 });
                 }}
@@ -874,7 +1051,7 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
                 bp={bp}
                 part={selPart}
                 wire={selWire}
-                running={running}
+                running={running && (steady || setup.kind === "outage")}
                 down={down}
                 onDown={(id, on) =>
                   setDown((d) => {
@@ -884,15 +1061,15 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
                     return next;
                   })
                 }
-                change={change}
+                change={(f) => change(f, `details:${open?.id}`)}
                 onRemovePart={(id) => {
                   removeParts([id]);
-                  setSel(null);
+                  pick([]);
                   setOpen(null);
                 }}
                 onRemoveWire={(id) => {
                   removeWires([id]);
-                  setSel(null);
+                  pick([]);
                   setOpen(null);
                 }}
                 onEditType={setTypeEdit}
@@ -965,9 +1142,10 @@ function Palette({
   const [q, setQ] = useState("");
   const searching = q.trim() !== "";
   const hit = <T extends PartType | ConnectorType>(list: T[]) => (searching ? list.filter((t) => matches(t, q)) : list);
-  const grouped = <T extends PartType | ConnectorType>(kind: TypeEdit["kind"], items: T[], render: (t: T) => ReactNode) =>
+  // Under their headings; only your own (`mine`) can be renamed, not the built-in ones.
+  const grouped = <T extends PartType | ConnectorType>(kind: TypeEdit["kind"], mine: boolean, items: T[], render: (t: T) => ReactNode) =>
     byCategory(items).map(([cat, list]) => {
-      const k = `${kind}:${cat}`;
+      const k = `${mine ? "" : "built-in "}${kind}:${cat}`;
       // A search shows its matches, collapsed category or not.
       const open = searching || !closed.has(k);
       return (
@@ -1012,9 +1190,11 @@ function Palette({
               >
                 <span aria-hidden="true"><Icon d={open ? I.chevronDown : I.chevronRight} /></span> {cat} <span className="muted">{list.length}</span>
               </button>
-              <button className="icon-button" onClick={() => setRenaming(k)} aria-label={`Rename the ${cat} category`} title="Rename this category">
-                <Icon d={I.pencil} />
-              </button>
+              {mine && (
+                <button className="icon-button" onClick={() => setRenaming(k)} aria-label={`Rename the ${cat} category`} title="Rename this category">
+                  <Icon d={I.pencil} />
+                </button>
+              )}
             </div>
           )}
           {open && list.map(render)}
@@ -1116,10 +1296,10 @@ function Palette({
       <div className="bp-inventory-list">
         {none && <p className="muted bp-note">Nothing matches &ldquo;{q.trim()}&rdquo;.</p>}
         <h3>Parts</h3>
-        {hit(PARTS).map((t) => item(t, false))}
+        {grouped("part", false, hit(PARTS), (t) => item(t, false))}
         <h3 title="Your own parts and connectors, kept for every blueprint">Your parts</h3>
         {bp.customParts.length === 0 && <p className="muted bp-note">Parts you make are kept here for every blueprint.</p>}
-        {grouped("part", hit(bp.customParts), (t) => item(t, true))}
+        {grouped("part", true, hit(bp.customParts), (t) => item(t, true))}
         <button
           className="bp-new"
           onClick={() =>
@@ -1135,8 +1315,9 @@ function Palette({
         <h3>Connectors</h3>
         {connNote}
         {!searching && automatic}
-        {hit(CONNECTORS).map((c) => conn(c, false))}
-        {grouped("connector", hit(bp.customConnectors), (c) => conn(c, true))}
+        {grouped("connector", false, hit(CONNECTORS), (c) => conn(c, false))}
+        {bp.customConnectors.length > 0 && <h3>Your connectors</h3>}
+        {grouped("connector", true, hit(bp.customConnectors), (c) => conn(c, true))}
         <button
           className="bp-new"
           onClick={() =>
@@ -1336,12 +1517,21 @@ function Details({
         <label className="bp-field">
           <span>Connector</span>
           <select value={wire.kind} onChange={(e) => setWire((w) => ({ ...w, kind: e.target.value }))}>
-            {connectorTypes(bp).map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name}
-                {target && !accepts(target, c.id) ? ` (a ${target.name} does not take this)` : ""}
-              </option>
-            ))}
+            {/* What the target takes first: the full list is long. */}
+            {[true, false].map((ok) => {
+              const list = connectorTypes(bp).filter((c) => (!target || accepts(target, c.id)) === ok);
+              return (
+                list.length > 0 && (
+                  <optgroup key={String(ok)} label={ok ? `${to?.label ?? "It"} takes` : `${to?.label ?? "It"} does not take`}>
+                    {list.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                )
+              );
+            })}
           </select>
         </label>
         {(() => {
@@ -1385,6 +1575,22 @@ function Details({
             onChange={(e) => setWire((w) => ({ ...w, calls: Math.max(0, Number(e.target.value) || 0) }))}
           />
         </label>
+        {connectorTypes(bp).find((c) => c.id === wire.kind)?.sync && (
+          <>
+            <NumberField
+              label={`If a call fails, try again (times, up to ${MAX_RETRIES})`}
+              value={wire.retries}
+              fallback={0}
+              onChange={(n) => setWire((w) => ({ ...w, retries: n ? Math.min(MAX_RETRIES, Math.ceil(n)) : undefined }))}
+            />
+            {!!wire.retries && (
+              <p className="muted bp-note">
+                A retried call can arrive twice, so the agent is told to make it safe to repeat. Retries wait 1 s, then twice as long each time.
+              </p>
+            )}
+            <NumberField label="Give up waiting after (seconds)" value={wire.timeout} fallback={TIMEOUT} onChange={(n) => setWire((w) => ({ ...w, timeout: n || undefined }))} />
+          </>
+        )}
         <label className="bp-field">
           <span>What goes over it (for the agent)</span>
           <textarea rows={3} value={wire.notes} onChange={(e) => setWire((w) => ({ ...w, notes: e.target.value }))} />
@@ -1398,67 +1604,6 @@ function Details({
     );
   }
   return null;
-}
-
-function Results({
-  bp,
-  sim,
-  scale,
-  onScale,
-  onPick,
-}: {
-  bp: Blueprint;
-  sim: NonNullable<ReturnType<typeof simulate>>;
-  scale: number;
-  onScale: (n: number) => void;
-  onPick: (id: string) => void;
-}) {
-  const label = (id: string) => bp.parts.find((p) => p.id === id)?.label ?? id;
-  return (
-    <section className="bp-results" aria-label="Simulation results">
-      <div className="bp-results-bar">
-        <strong>Simulation</strong>
-        <label className="bp-scale">
-          Load ×{scale < 1 ? scale.toFixed(2) : scale.toFixed(1)}
-          {/* Logarithmic, 0.1× to 50×. */}
-          <input
-            type="range"
-            min={-1}
-            max={Math.log10(50)}
-            step={0.01}
-            value={Math.log10(scale)}
-            onChange={(e) => onScale(10 ** Number(e.target.value))}
-            aria-label="Load multiplier"
-          />
-        </label>
-        <button onClick={() => onScale(1)} disabled={scale === 1}>
-          ×1
-        </button>
-      </div>
-      <ul className="bp-entries">
-        {sim.entries.map((e) => (
-          <li key={e.part}>
-            From <strong>{label(e.part)}</strong>: {rate(e.rps)} req/s · {ms(e.latency)} each ·{" "}
-            <span className={e.ok < 0.99 ? "failure" : "ok"}>{(e.ok * 100).toFixed(1)}% succeed</span>
-          </li>
-        ))}
-      </ul>
-      {sim.findings.length === 0 ? (
-        <p className="muted">No problems found.</p>
-      ) : (
-        <ul className="bp-findings">
-          {sim.findings.map((f, i) => (
-            <li key={i} className={f.level}>
-              <button className="link-button" onClick={() => f.parts[0] && onPick(f.parts[0])} disabled={!f.parts.length}>
-                <span className="bp-tag">{f.area === "bug" ? "Bug" : f.area === "scale" ? "Scaling" : "Deploy"}</span>
-                {f.text}
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
-    </section>
-  );
 }
 
 /** Lines of text, one item each: kept as typed until it is used, so Enter works. */

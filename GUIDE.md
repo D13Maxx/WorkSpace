@@ -299,12 +299,23 @@ a bit like LTspice or Multisim but for software:
   space. Ctrl+wheel or a pinch zooms; so do the + and − buttons.
 - **The left side** shows the parts and connectors you use most (the usual
   ones until you have used some). **View full inventory** opens all of them
-  over the canvas, with a search (name, description or category), your own
-  parts and connectors, and **+ New part** / **+ New connector**. Drag or click
-  from there too; Esc closes it.
-- **Parts:** drag them from the left onto the canvas, or click one to add it:
-  users, web front end, API service, worker, queue, database, cache, LLM, AI
-  agent, vector database, third-party API, and more.
+  over the canvas, under headings, with a search (name, description, category
+  or a product, like *kafka* or *stripe*), your own parts and connectors, and
+  **+ New part** / **+ New connector**. Drag or click from there too; Esc
+  closes it.
+- **Parts:** drag them from the left onto the canvas, or click one to add it.
+  There are 82: clients (mobile, desktop, command line, devices), front ends,
+  network (gateway, CDN, rate limiter), back-end services (serverless,
+  real-time, sign-in, workflows), messaging, data stores, AI (retrieval, local
+  models, tool servers, speech), outside services (payments, email, maps) and
+  operations. Their numbers are ordinary starting points: change them in a
+  part's details.
+- **Editing:** Ctrl+Z undoes and Ctrl+Y redoes, up to 100 steps (in a text
+  field, Ctrl+Z undoes the typing). Ctrl+click or Shift+drag selects several
+  parts, to move or delete together. Ctrl+C, Ctrl+X and Ctrl+V copy, cut and
+  paste them with the wires between them, in another blueprint's window too;
+  Ctrl+D duplicates. Undo starts over when the file changes on disk, as when the
+  agent records where it wrote the code.
 - **Inventory:** **+ New part** and **+ New connector** (in the full inventory) make your own, and
   they are kept in the inventory for every blueprint (in the app data folder,
   `parts-library.json`). ✎ edits one everywhere it is used; 🗑 removes it from
@@ -329,8 +340,9 @@ a bit like LTspice or Multisim but for software:
   connector a port does not take, or a wire to a port that is gone. The agent
   is told every port, setting and which ports each wire joins.
 - **Connectors:** drag from a part's right dot to another part's left dot.
-  HTTP, function call, SQL, cache, LLM request, queue message, event, or your
-  own. Click a connector on the left to use it for new wires (and the
+  There are 29 (HTTP, gRPC, GraphQL, WebSocket, webhook, SQL, document and
+  search queries, queue message, event stream, LLM request, tool call…), or your
+  own. A wire's details list the ones its target takes first. Click a connector on the left to use it for new wires (and the
   selected wire), or drag it onto a wire to change that one; **Automatic**
   picks one the target takes. Dashed connectors do
   not wait for an answer.
@@ -338,6 +350,11 @@ a bit like LTspice or Multisim but for software:
   builds from this), its load, its speed, its error rate and how many copies
   run. Tick **Keeps state in its own memory** for a service that holds
   sessions, carts or counters itself rather than in a cache or database.
+- **Retries and timeouts:** on a wire that waits for its answer, set how many
+  times a failed call is tried again (up to 5; the first retry waits 1 s, each
+  later one twice as long) and when to give up (30 s unless you say). Run counts
+  the extra traffic, and the agent builds both. A retried call can arrive twice,
+  so the agent is told to make it safe to repeat.
 - **Contracts** say what a part does, not just how it looks: its
   **operations** (`createOrder` takes `items, customerId`, returns `orderId`),
   the **data it keeps** and its **rules**, one per line. Set them in a part's
@@ -347,21 +364,33 @@ a bit like LTspice or Multisim but for software:
   an operation the target does not have, or one missing what the operation
   takes, and flags parts with no function written (the agent would guess).
   The agent is told every operation, data line and rule, and builds them.
-- **Run** simulates steady traffic through the drawing. Each wire shows its
-  requests per second and each part its load, latency and how full it is.
-  Findings are listed as **Bug** (connectors a part does not take, loops that
+- **Run** plays traffic through the drawing. Choose **Steady traffic**, a
+  **Traffic spike** (from 0:20 to 0:50), **Slow growth**, or **A part goes
+  down** (from 0:20 to 0:50, then back), how strong, and how long: 2 minutes, 10
+  minutes or 1 hour. Play it, or drag along the timeline: each wire shows its
+  requests per second, and each part its load, latency, how full it is and how
+  many requests wait in it. *In this run* says what failed, how large a backlog
+  grew, when it cleared and what filled up first. Work waits in a queue and
+  survives the worker going down; sent straight to a part's own memory, it is
+  lost with it.
+- **What the drawing has wrong**, whatever the scenario, is listed under *In the
+  drawing* as **Bug** (connectors a part does not take, loops that
   wait on themselves, parts nothing reaches, state kept in memory across
   several copies, where requests land on a copy that never saw it),
-  **Scaling** (overloaded parts
-  and how many copies they need, how far the load can grow) and **Deploy**
+  **Scaling** (overloaded parts, workers that fall behind their queue, how many
+  copies they need, how far the load can grow) and **Deploy**
   (requests past a 30 s timeout, single points of failure, low success rates,
   state kept in memory that every restart loses). The fix it suggests for
   state is an external state store: the cache or database the part already
   talks to, or a new one. The agent is told to keep every service stateless
   unless it is ticked.
-  The load slider runs it at 0.1× to 50×, and **Simulate this part failing**
-  takes one part down.
-- **Build with agent** (enabled once Run finds no bugs) saves, then opens a
+  A finding with one clear answer has a button that says what it does, such as
+  **Run 4 copies** or **Retry 2 times**; Ctrl+Z takes it back. More copies are
+  never suggested for a service someone else runs. With steady traffic the load
+  slider runs it at 0.1× to 50×, and **Simulate this part failing**, in a part's
+  details, takes that part down for the whole run.
+- **Build with agent** (enabled once the drawing has no errors; a bad spike does
+  not stop it) saves, then opens a
   new chat in the main window (with the model you last picked in a chat, as
   new chats and Build with AI use too) that asks the agent to write the whole system into the
   blueprint's folder in one go, with a README, local run config and tests.
@@ -395,8 +424,10 @@ it wrote each part's code (the part's *Its code* field, which you can also
 set). Double-click a part, or **Open** in its details, to open that file in
 the editor or that folder on the left.
 
-The simulation is a model (steady-state queueing), not your code running: it
-catches design mistakes before code exists. The file is plain JSON with a copy
+The simulation is a model (average flows and queues), not your code running: it
+catches design mistakes before code exists, and the same drawing always gives the
+same run. It does not show the slowest 1% of requests, and a real retry storm can
+be worse than the one it shows. The file is plain JSON with a copy
 of each custom part it uses, so it works without the inventory and the agent
 can read or change it too.
 

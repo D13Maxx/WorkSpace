@@ -156,3 +156,13 @@ assert.deepEqual(wrote.slice(1).map((m) => [m.what, m.from, m.to, m.text]), [["b
   assert.equal(board(team.map((w) => ({ ...w, status: "done" })), false)[0].status, "done");
 }
 console.log("agent view: ok");
+
+// Villain names: display only, numbered like the label, anything unknown kept.
+const { villain } = await import("../src/agents.ts");
+assert.equal(villain("Lead"), "Mastermind");
+assert.equal(villain("implementer"), "Forger");
+assert.equal(villain("implementer-2"), "Forger 2");
+assert.equal(villain("reviewer 3"), "Judge 3");
+assert.equal(villain("docs-writer"), "Scribe");
+assert.equal(villain("You"), "You");
+assert.equal(villain("project-scanner"), "project-scanner");

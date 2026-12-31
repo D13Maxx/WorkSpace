@@ -189,3 +189,21 @@ export function teamChat(saved: TeamLine[], live: TeamLine[], workers: Worker[])
     text: l.text,
   }));
 }
+
+const VILLAINS: Record<string, string> = {
+  lead: "Mastermind",
+  worker: "Henchman",
+  explorer: "Shade",
+  implementer: "Forger",
+  tester: "Inquisitor",
+  debugger: "Exorcist",
+  reviewer: "Judge",
+  "docs-writer": "Scribe",
+};
+
+/** The name shown for an agent: its villain name, numbered like its label ("Forger 2"). Display only. */
+export function villain(name: string): string {
+  const [, base, num] = name.match(/^(.*?)(?:[ -](\d+))?$/)!;
+  const alias = VILLAINS[base.toLowerCase()];
+  return alias ? (num ? `${alias} ${num}` : alias) : name;
+}

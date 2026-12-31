@@ -2,7 +2,8 @@
 //! messages, each framed by a `Content-Length` header. LSP and DAP share the
 //! framing, so one bridge serves both; the webview speaks the protocol.
 //!
-//! Which program runs is decided here from the file type, never by the page.
+//! Which program runs is decided here from the file type, never by the page;
+//! a language the user added (packs.rs) is saved only after a system dialog.
 
 use serde::Serialize;
 use std::collections::HashMap;
@@ -195,7 +196,7 @@ pub fn stop_all() {
 }
 
 /// `C:\x` for `\\?\C:\x`: language servers and gdb want plain paths.
-fn plain(path: &Path) -> PathBuf {
+pub(crate) fn plain(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
     match text.strip_prefix(r"\\?\") {
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
@@ -232,6 +233,11 @@ fn server_for(ext: &str) -> Option<(Candidates, &'static str)> {
         "go" => (
             &[("gopls", &[])],
             "gopls (go install golang.org/x/tools/gopls@latest)",
+        ),
+        "rb" => (&[("ruby-lsp", &[])], "ruby-lsp (the Ruby pack)"),
+        "php" => (
+            &[("intelephense", &["--stdio"])],
+            "Intelephense (the PHP pack)",
         ),
         _ => return None,
     })
@@ -292,6 +298,9 @@ fn ts_major(tsc: &Path) -> u32 {
 /// # Errors
 /// No server is known for the type, or none is installed.
 pub fn language_server(root: &Path, ext: &str) -> Result<Command, String> {
+    if ext == "java" {
+        return jdtls(root);
+    }
     let (candidates, install) =
         server_for(ext).ok_or_else(|| format!("no language server is known for .{ext} files"))?;
     let (program, args) = candidates
@@ -306,6 +315,73 @@ pub fn language_server(root: &Path, ext: &str) -> Result<Command, String> {
         })?;
     let mut cmd = Command::new(program);
     cmd.args(args).current_dir(plain(root));
+    Ok(cmd)
+}
+
+/// Where the Java pack unpacks Eclipse's jdtls, once it is there.
+#[must_use]
+pub fn jdtls_home() -> Option<PathBuf> {
+    let dir = if cfg!(windows) {
+        PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Programs\jdtls")
+    } else {
+        PathBuf::from(std::env::var_os("HOME")?).join(".local/share/jdtls")
+    };
+    jdtls_launcher(&dir).map(|_| dir)
+}
+
+/// jdtls's Equinox launcher jar; its name carries a version.
+fn jdtls_launcher(home: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(home.join("plugins"))
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name().and_then(OsStr::to_str).is_some_and(|n| {
+                n.starts_with("org.eclipse.equinox.launcher_") && n.ends_with(".jar")
+            })
+        })
+}
+
+/// Eclipse's Java language server, started with java as its own script would.
+fn jdtls(root: &Path) -> Result<Command, String> {
+    const MISSING: &str =
+        "no Java language server is installed; install the Java pack in Settings → Languages";
+    let home = jdtls_home().ok_or(MISSING)?;
+    let launcher = jdtls_launcher(&home).ok_or(MISSING)?;
+    let java = installed("java").ok_or(MISSING)?;
+    let config = home.join(if cfg!(windows) {
+        "config_win"
+    } else if cfg!(target_os = "macos") {
+        "config_mac"
+    } else {
+        "config_linux"
+    });
+    // jdtls keeps an index per project in its -data folder.
+    let data = {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        root.hash(&mut h);
+        std::env::temp_dir().join(format!("workspace-jdtls-{:x}", h.finish()))
+    };
+    let mut cmd = Command::new(java);
+    cmd.args([
+        "-Declipse.application=org.eclipse.jdt.ls.core.id1",
+        "-Dosgi.bundles.defaultStartLevel=4",
+        "-Declipse.product=org.eclipse.jdt.ls.core.product",
+        "-Xmx1G",
+        "--add-modules=ALL-SYSTEM",
+        "--add-opens",
+        "java.base/java.util=ALL-UNNAMED",
+        "--add-opens",
+        "java.base/java.lang=ALL-UNNAMED",
+        "-jar",
+    ])
+    .arg(launcher)
+    .arg("-configuration")
+    .arg(config)
+    .arg("-data")
+    .arg(data)
+    .current_dir(plain(root));
     Ok(cmd)
 }
 

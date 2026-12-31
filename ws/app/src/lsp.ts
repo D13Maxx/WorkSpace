@@ -26,6 +26,7 @@ import { EditorView, keymap, showDialog, type Command } from "@codemirror/view";
 import { forEachDiagnostic } from "@codemirror/lint";
 import DOMPurify from "dompurify";
 import { api } from "./api";
+import { customLanguage, customLanguagesLoaded } from "./customLanguages";
 import { hasDraft } from "./components/FileViewer";
 import { applyTextEdits, editsByUri, relativeTo, uriPath, type TextEdit } from "./lspEdits";
 
@@ -50,6 +51,9 @@ const LANGS: Record<string, [string, string]> = {
   cjs: ["ts", "javascript"],
   jsx: ["ts", "javascriptreact"],
   go: ["go", "go"],
+  java: ["java", "java"],
+  rb: ["rb", "ruby"],
+  php: ["php", "php"],
 };
 
 /** `file:///C:/proj/src/a.rs` for root `C:\proj` and path `src/a.rs`. */
@@ -398,7 +402,10 @@ export function stopLanguageServers(root: string): void {
 /** The language server for `ext` files in `root`, started if need be; null
  *  for a type no server is known for. An error says what to install. */
 export async function languageServer(root: string, ext: string): Promise<Started | null> {
-  const lang = LANGS[ext];
+  // A language the user added with a server wins, as it does in lsp_start.
+  await customLanguagesLoaded();
+  const custom = customLanguage(ext);
+  const lang: [string, string] | undefined = custom?.server ? [custom.id, custom.id.replace(/^custom-/, "")] : LANGS[ext];
   if (!lang) return null;
   const key = `${root}\n${lang[0]}`;
   let p = started.get(key);
