@@ -959,6 +959,23 @@ select:focus {
   color: var(--text);
 }
 
+/* A blood-red edge marks the one selected row, like the activity bar's. */
+.tree-item.selected,
+.conversation-list li.active {
+  position: relative;
+}
+.tree-item.selected::before,
+.conversation-list li.active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 5px;
+  bottom: 5px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+
 .tree-icon {
   display: inline-block;
   width: 16px;
