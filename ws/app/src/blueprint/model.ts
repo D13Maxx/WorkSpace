@@ -2,7 +2,9 @@
 // simulation to catch bugs, scaling and deployment problems before any code
 // exists, then handed to the agent to build in one go.
 //
-// No imports, so `node src/blueprint/model.test.ts` can test it directly.
+// Only plain .ts imports, so `node scripts/test-blueprint.mjs` can test it directly.
+
+import { CONNECTORS, PARTS } from "./catalog.ts";
 
 export interface ConnectorType {
   id: string;
@@ -105,7 +107,12 @@ export interface PartType {
   settings?: Setting[];
   /** What every part of this kind does, until a placed one has its own. */
   contract?: Contract;
+  /** Someone else runs it (a payment provider, a hosted model), so more copies are not yours to add. */
+  hosted?: boolean;
 }
+
+/** Whether someone else runs parts of type `t`: as it says, else by what it looks like. */
+export const hostedBy = (t: PartType): boolean => t.hosted ?? (t.category === "External" || t.accepts.join() === "llm");
 
 export const TUNABLES = ["capacity", "latency", "errorRate", "replicas", "source"] as const;
 export type Tunable = (typeof TUNABLES)[number];
@@ -161,16 +168,6 @@ export interface Blueprint {
   sandbox?: Sandbox;
 }
 
-export const CONNECTORS: ConnectorType[] = [
-  { id: "http", name: "HTTP / REST", color: "#4f8cff", sync: true, latency: 5, description: "A request and its response over HTTP." },
-  { id: "call", name: "Function call", color: "#9aa4b2", sync: true, latency: 0, description: "A direct call inside the same program." },
-  { id: "sql", name: "SQL query", color: "#e0a030", sync: true, latency: 1, description: "Queries against a database." },
-  { id: "kv", name: "Cache get/set", color: "#e05555", sync: true, latency: 1, description: "Key-value reads and writes." },
-  { id: "llm", name: "LLM request", color: "#b07cff", sync: true, latency: 20, description: "A prompt sent to a language model, and its reply." },
-  { id: "message", name: "Queue message", color: "#2fbf8f", sync: false, latency: 2, description: "A job put on a queue; the sender does not wait." },
-  { id: "event", name: "Event (pub/sub)", color: "#23b5c9", sync: false, latency: 2, description: "An event published to whoever subscribes." },
-];
-
 const part = (p: Omit<PartType, "errorRate" | "replicas" | "stateful" | "source"> & Partial<PartType>): PartType => ({
   errorRate: 0,
   replicas: 1,
@@ -179,22 +176,8 @@ const part = (p: Omit<PartType, "errorRate" | "replicas" | "stateful" | "source"
   ...p,
 });
 
-export const PARTS: PartType[] = [
-  part({ id: "users", name: "Users", color: "#5b6b82", description: "People using the system from a browser or app.", capacity: 0, latency: 0, source: 50, accepts: [] }),
-  part({ id: "schedule", name: "Scheduled job", color: "#5b6b82", description: "Work that starts on a timer (cron).", capacity: 0, latency: 0, source: 0.02, accepts: [] }),
-  part({ id: "web", name: "Web front end", color: "#4f8cff", description: "The website or web app the users see.", capacity: 2000, latency: 10, accepts: ["http"] }),
-  part({ id: "lb", name: "Load balancer", color: "#4f8cff", description: "Spreads requests over the copies behind it.", capacity: 20000, latency: 1, accepts: ["http"] }),
-  part({ id: "api", name: "API service", color: "#3d7be0", description: "A backend service answering requests.", capacity: 200, latency: 25, accepts: ["http", "call"] }),
-  part({ id: "worker", name: "Background worker", color: "#2fbf8f", description: "Processes jobs from a queue or events.", capacity: 20, latency: 300, accepts: ["message", "event", "call"] }),
-  part({ id: "queue", name: "Queue", color: "#2fbf8f", description: "Holds jobs until a worker takes them.", capacity: 5000, latency: 2, stateful: true, accepts: ["message", "event"] }),
-  part({ id: "db", name: "Database", color: "#e0a030", description: "Stores the system's data (SQL).", capacity: 800, latency: 4, stateful: true, accepts: ["sql"] }),
-  part({ id: "cache", name: "Cache", color: "#e05555", description: "Keeps hot data in memory (Redis-like).", capacity: 20000, latency: 1, stateful: true, accepts: ["kv"] }),
-  part({ id: "storage", name: "File storage", color: "#c98a2e", description: "Stores files and uploads (S3-like).", capacity: 1000, latency: 30, stateful: true, accepts: ["http"] }),
-  part({ id: "llm", name: "LLM", color: "#b07cff", description: "A hosted language model.", capacity: 5, latency: 3000, errorRate: 0.01, accepts: ["llm"] }),
-  part({ id: "agent", name: "AI agent", color: "#9a5cf0", description: "An LLM loop that plans and uses tools.", capacity: 2, latency: 500, accepts: ["http", "message", "call"] }),
-  part({ id: "vector", name: "Vector database", color: "#c8902a", description: "Stores embeddings for search and retrieval.", capacity: 300, latency: 15, stateful: true, accepts: ["sql", "http"] }),
-  part({ id: "external", name: "Third-party API", color: "#7a8597", description: "A service someone else runs (payments, email…).", capacity: 50, latency: 200, errorRate: 0.01, accepts: ["http"] }),
-];
+/** The built-in parts and connectors (see catalog.ts). */
+export { CONNECTORS, PARTS };
 
 export function emptyBlueprint(name: string): Blueprint {
   return { version: 1, name, description: "", stack: "", parts: [], wires: [], customParts: [], customConnectors: [] };

@@ -965,9 +965,10 @@ function Palette({
   const [q, setQ] = useState("");
   const searching = q.trim() !== "";
   const hit = <T extends PartType | ConnectorType>(list: T[]) => (searching ? list.filter((t) => matches(t, q)) : list);
-  const grouped = <T extends PartType | ConnectorType>(kind: TypeEdit["kind"], items: T[], render: (t: T) => ReactNode) =>
+  // Under their headings; only your own (`mine`) can be renamed, not the built-in ones.
+  const grouped = <T extends PartType | ConnectorType>(kind: TypeEdit["kind"], mine: boolean, items: T[], render: (t: T) => ReactNode) =>
     byCategory(items).map(([cat, list]) => {
-      const k = `${kind}:${cat}`;
+      const k = `${mine ? "" : "built-in "}${kind}:${cat}`;
       // A search shows its matches, collapsed category or not.
       const open = searching || !closed.has(k);
       return (
@@ -1012,9 +1013,11 @@ function Palette({
               >
                 <span aria-hidden="true"><Icon d={open ? I.chevronDown : I.chevronRight} /></span> {cat} <span className="muted">{list.length}</span>
               </button>
-              <button className="icon-button" onClick={() => setRenaming(k)} aria-label={`Rename the ${cat} category`} title="Rename this category">
-                <Icon d={I.pencil} />
-              </button>
+              {mine && (
+                <button className="icon-button" onClick={() => setRenaming(k)} aria-label={`Rename the ${cat} category`} title="Rename this category">
+                  <Icon d={I.pencil} />
+                </button>
+              )}
             </div>
           )}
           {open && list.map(render)}
@@ -1116,10 +1119,10 @@ function Palette({
       <div className="bp-inventory-list">
         {none && <p className="muted bp-note">Nothing matches &ldquo;{q.trim()}&rdquo;.</p>}
         <h3>Parts</h3>
-        {hit(PARTS).map((t) => item(t, false))}
+        {grouped("part", false, hit(PARTS), (t) => item(t, false))}
         <h3 title="Your own parts and connectors, kept for every blueprint">Your parts</h3>
         {bp.customParts.length === 0 && <p className="muted bp-note">Parts you make are kept here for every blueprint.</p>}
-        {grouped("part", hit(bp.customParts), (t) => item(t, true))}
+        {grouped("part", true, hit(bp.customParts), (t) => item(t, true))}
         <button
           className="bp-new"
           onClick={() =>
@@ -1135,8 +1138,9 @@ function Palette({
         <h3>Connectors</h3>
         {connNote}
         {!searching && automatic}
-        {hit(CONNECTORS).map((c) => conn(c, false))}
-        {grouped("connector", hit(bp.customConnectors), (c) => conn(c, true))}
+        {grouped("connector", false, hit(CONNECTORS), (c) => conn(c, false))}
+        {bp.customConnectors.length > 0 && <h3>Your connectors</h3>}
+        {grouped("connector", true, hit(bp.customConnectors), (c) => conn(c, true))}
         <button
           className="bp-new"
           onClick={() =>
@@ -1336,12 +1340,21 @@ function Details({
         <label className="bp-field">
           <span>Connector</span>
           <select value={wire.kind} onChange={(e) => setWire((w) => ({ ...w, kind: e.target.value }))}>
-            {connectorTypes(bp).map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name}
-                {target && !accepts(target, c.id) ? ` (a ${target.name} does not take this)` : ""}
-              </option>
-            ))}
+            {/* What the target takes first: the full list is long. */}
+            {[true, false].map((ok) => {
+              const list = connectorTypes(bp).filter((c) => (!target || accepts(target, c.id)) === ok);
+              return (
+                list.length > 0 && (
+                  <optgroup key={String(ok)} label={ok ? `${to?.label ?? "It"} takes` : `${to?.label ?? "It"} does not take`}>
+                    {list.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                )
+              );
+            })}
           </select>
         </label>
         {(() => {
