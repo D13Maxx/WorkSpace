@@ -4,9 +4,17 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Workspace</title>
+    <style>
+      /* Dark before the app's styles load, so launch never flashes white. */
+      html, body { margin: 0; height: 100%; background: #0c0c0d; }
+      .splash { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; font: 500 13px/1 system-ui, sans-serif; color: #75757c; }
+      .splash img { width: 96px; height: 96px; border-radius: 22px; box-shadow: 0 0 0 1px rgba(224, 68, 76, 0.35); }
+      .splash span { letter-spacing: 0.02em; }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <!-- React replaces this splash on its first render. -->
+    <div id="root"><div class="splash" role="status"><img src="/splash.png" alt="" /><span>Workspace</span></div></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
