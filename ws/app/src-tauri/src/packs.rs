@@ -647,13 +647,16 @@ impl Search {
         } else {
             &[""]
         };
-        names.iter().find_map(|name| {
-            std::env::split_paths(&self.path).find_map(|dir| {
-                exts.iter()
-                    .map(|ext| dir.join(format!("{name}{ext}")))
-                    .find(|p| p.is_file())
+        names
+            .iter()
+            .find_map(|name| {
+                std::env::split_paths(&self.path).find_map(|dir| {
+                    exts.iter()
+                        .map(|ext| dir.join(format!("{name}{ext}")))
+                        .find(|p| p.is_file())
+                })
             })
-        })
+            .or_else(|| names.contains(&"winget").then(winget_alias).flatten())
     }
 
     fn command(&self, program: &Path) -> tokio::process::Command {
@@ -717,6 +720,18 @@ impl Search {
             }
         }
     }
+}
+
+/// winget lives only as an app alias in WindowsApps, a folder the search
+/// skips (its python is a Store stand-in), and an alias is a link that
+/// `is_file` cannot follow: look for the link itself.
+fn winget_alias() -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let alias = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+        .join(r"Microsoft\WindowsApps\winget.exe");
+    std::fs::symlink_metadata(&alias).is_ok().then_some(alias)
 }
 
 /// A command that opens no console window of its own, which a GUI app's
@@ -1246,6 +1261,18 @@ mod tests {
             PACKS[0].id, "core",
             "core comes first: the others use its Node.js"
         );
+    }
+
+    #[test]
+    fn winget_is_found_as_its_app_alias() {
+        // Only where Windows put the alias, as it does with App Installer.
+        if let Some(alias) = winget_alias() {
+            let search = Search {
+                path: String::new(),
+            };
+            assert_eq!(search.find(&["winget"]), Some(alias));
+            assert!(can_install(&search));
+        }
     }
 
     #[test]
