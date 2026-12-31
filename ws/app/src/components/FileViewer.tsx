@@ -9,6 +9,7 @@ import { api, ask } from "../api";
 import { CodeEditor } from "./CodeEditor";
 import { MarkdownPreview } from "./MarkdownPreview";
 import { fileUri, languageServer } from "../lsp";
+import { customLanguage } from "../customLanguages";
 import { breakpointGutter } from "../breakpoints";
 import { gitChanged, gitExtensions } from "../git";
 import { I, Icon } from "./icons";
@@ -20,7 +21,7 @@ const MARKDOWN = new Set(["md", "markdown", "mdx"]);
 
 /** Files the output panel can build and run. */
 export const RUNNABLE = new Set([
-  ...["c", "cpp", "cc", "cxx", "py", "rs", "tex"],
+  ...["c", "cpp", "cc", "cxx", "py", "rs", "tex", "java", "kt", "rb", "php"],
   ...["js", "mjs", "cjs", "ts", "mts", "cts"],
 ]);
 
@@ -42,7 +43,7 @@ const EDITABLE_NAMES = new Set(["makefile", "dockerfile", "cmakelists.txt", "pro
 
 export function opensHere(path: string): boolean {
   const name = (path.split(/[\\/]/).pop() ?? "").toLowerCase();
-  return EDITABLE_NAMES.has(name) || EDITABLE.has(extOf(path));
+  return EDITABLE_NAMES.has(name) || EDITABLE.has(extOf(path)) || customLanguage(extOf(path)) !== undefined;
 }
 
 export function extOf(path: string): string {

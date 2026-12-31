@@ -1624,6 +1624,7 @@ mod tests {
 /// on `on_event`. Returns the id `bridge_send` and `bridge_stop` take.
 #[tauri::command]
 pub fn lsp_start(
+    app: tauri::AppHandle,
     root: String,
     ext: String,
     on_event: Channel<crate::bridge::BridgeEvent>,
@@ -1631,7 +1632,12 @@ pub fn lsp_start(
     let root = std::path::Path::new(root.trim())
         .canonicalize()
         .map_err(err)?;
-    let cmd = crate::bridge::language_server(&root, &ext.to_ascii_lowercase())?;
+    let ext = ext.to_ascii_lowercase();
+    // A language the user added wins: it may replace a built-in server.
+    let cmd = match crate::packs::custom_server(&app, &root, &ext) {
+        Some(cmd) => cmd?,
+        None => crate::bridge::language_server(&root, &ext)?,
+    };
     crate::bridge::start(cmd, move |e| {
         let _ = on_event.send(e);
     })
