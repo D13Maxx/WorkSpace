@@ -473,12 +473,14 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
     setDirty(blueprintText(next) !== clean.current);
   };
 
+  // Where the parts sit changes nothing in the check: dragging one must not run it at every step.
+  const shape = useMemo(() => bp && JSON.stringify({ ...bp, parts: bp.parts.map((p) => ({ ...p, x: 0, y: 0 })) }), [bp]);
   // The check the build waits on is always at the drawn load with nothing failed.
-  const base = useMemo(() => bp && simulate(bp), [bp]);
+  const base = useMemo(() => bp && simulate(bp), [shape]);
   // Since the last build; null before there was one.
   const changes = useMemo(() => bp && changesOf(bp), [bp]);
   const steady = setup.kind === "steady";
-  const live = useMemo(() => (bp && running && steady ? simulate(bp, setup.scale, down) : base), [bp, running, steady, setup.scale, down, base]);
+  const live = useMemo(() => (bp && running && steady ? simulate(bp, setup.scale, down) : base), [shape, running, steady, setup.scale, down, base]);
   // A long run of a big drawing takes a moment: typing does not wait for it.
   const calm = useDeferredValue(bp);
   const run = useMemo(() => (calm && running ? play(calm, { ...setup, down }) : null), [calm, running, setup, down]);

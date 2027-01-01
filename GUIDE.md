@@ -433,7 +433,8 @@ a bit like LTspice or Multisim but for software:
   several copies, where requests land on a copy that never saw it),
   **Scaling** (overloaded parts, workers that fall behind their queue, how many
   copies they need, how far the load can grow, parts a slow one would block, and
-  retries that could keep a part down) and **Deploy**
+  retries, anywhere on the way to a part, that could keep it down: Run plays a
+  burst of traffic and a short outage to find out) and **Deploy**
   (requests past a 30 s timeout, single points of failure, low success rates,
   state kept in memory that every restart loses). The fix it suggests for
   state is an external state store: the cache or database the part already

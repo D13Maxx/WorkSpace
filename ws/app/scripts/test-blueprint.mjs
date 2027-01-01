@@ -1,7 +1,8 @@
 // Checks the blueprint simulator: `node scripts/test-blueprint.mjs`.
 import assert from "node:assert/strict";
 import { buildPrompt } from "../src/blueprint/handoff.ts";
-import { blueprintText, byCategory, calibrate, emptyBlueprint, forSave, matches, mostUsed, normaliseSandbox, parseBlueprint, parseLibrary, queueWait, readableId, simulate, upsert, withLibrary } from "../src/blueprint/model.ts";
+import { blueprintText, byCategory, calibrate, emptyBlueprint, forSave, inTime, matches, mostUsed, normaliseSandbox, parseBlueprint, parseLibrary, queueWait, readableId, simulate, upsert, withLibrary } from "../src/blueprint/model.ts";
+import { play } from "../src/blueprint/timeline.ts";
 
 const part = (id, type, set = {}) => ({ id, type, label: id, x: 0, y: 0, notes: "", set });
 const wire = (from, to, kind, calls = 1) => ({ id: `${from}-${to}`, from, to, kind, calls, notes: "" });
@@ -306,20 +307,42 @@ assert.equal(parseBlueprint(blueprintText(holding(1000)), "x").parts[1].set.hold
 assert.ok(buildPrompt(holding(1000), "x", "", simulate(holding(1000))).includes("holds at most 1000 requests at once"));
 assert.ok(!buildPrompt(alone, "x", "", simulate(alone)).includes("at once per copy"));
 
-// ---- retry storms: fine now, but a slowdown would not pass
-const stormy = (retries) => ({
+// ---- retry storms: fine now, but a burst or an outage would not pass
+const stormy = (onDb, onApi = {}, holds) => ({
   ...emptyBlueprint("storm"),
-  parts: [part("users", "users"), part("api", "api", { holds: 5000 }), part("db", "db", { capacity: 100 })],
-  wires: [wire("users", "api", "http"), { ...wire("api", "db", "sql"), timeout: 2, ...(retries ? { retries } : {}) }],
+  parts: [part("users", "users", { source: 80 }), part("api", "api", holds ? { holds } : {}), part("db", "db", { capacity: 100 })],
+  wires: [{ ...wire("users", "api", "http"), ...onApi }, { ...wire("api", "db", "sql"), ...onDb }],
 });
-sim = simulate(stormy(3));
+const storms = (bp) => simulate(bp).findings.filter((f) => /^(Retries can keep|If .* retries pile on)/.test(f.text));
+// The API retries its database: with the usual room it keeps it down too, however many the tries.
+for (const retries of [1, 2, 3]) {
+  const [f, ...more] = storms(stormy({ retries, timeout: 1 }));
+  assert.ok(f.level === "warning" && f.text.includes(`Retries can keep db down`) && !more.length, f.text);
+}
+sim = simulate(stormy({ retries: 3, timeout: 1 }, {}, 5000));
 assert.equal(sim.entries[0].ok, 1);
-assert.ok(has(sim, "scale", "Retries can keep db down: once it slows down, each call is sent up to 4 times, so 50.0 req/s can become 200 against a limit of 100"));
-assert.equal(fix(stormy(3), 1, "Retry once").wires[1].retries, 1);
-assert.ok(!simulate(stormy(0)).findings.some((f) => /retries/i.test(f.text)));
-// With time to answer a full queue, it recovers by itself: said, but no warning.
-const patient = { ...stormy(3), wires: stormy(3).wires.map((w) => ({ ...w, timeout: undefined })) };
-assert.ok(simulate(patient).findings.some((f) => f.level === "info" && f.text.includes("It recovers, but more slowly")));
+assert.ok(has(sim, "scale", "api sends a failed call to db up to 4 times, so 80.0 req/s at db can become 320 against a limit of 100"));
+// Retries further up do the same, though nothing retries the database itself.
+const [fromUsers] = storms(stormy({}, { retries: 1, timeout: 1 }));
+assert.ok(fromUsers.level === "warning" && fromUsers.text.includes("db down") && fromUsers.text.includes("users sends a failed call to api up to 2 times"), fromUsers.text);
+assert.equal(fix(stormy({}, { retries: 1, timeout: 1 }), 1, "Do not retry").wires[0].retries, undefined);
+// The most tries that still recover, where there are some.
+const spare = { ...stormy({ retries: 3, timeout: 1 }), parts: stormy({}).parts.map((p) => (p.id === "users" ? { ...p, set: { source: 45 } } : p.id === "api" ? { ...p, set: { holds: 5000 } } : p)) };
+assert.equal(fix(spare, 1, "Retry once").wires[1].retries, 1);
+// Without retries, or with time for a full queue to answer, it recovers: no warning.
+assert.deepEqual(storms(stormy({ timeout: 1 })), []);
+assert.deepEqual(storms(stormy({ retries: 3 })).map((f) => f.level), ["info"]);
+
+// What the check says is what a run shows.
+for (const [bp, down] of [[stormy({ retries: 2, timeout: 1 }), true], [stormy({}, { retries: 1, timeout: 1 }), true], [stormy({ retries: 2, timeout: 3 }), false], [stormy({}, { retries: 2, timeout: 3 }), false]]) {
+  const last = play(bp, { kind: "spike", scale: 2, seconds: 120, down: new Set() }).frames.at(-1);
+  assert.equal(last.ok < 0.9, down);
+  assert.equal(storms(bp)[0].level === "warning", down);
+}
+
+// Near the timeout some answers make it: half at it, none or all far from it.
+assert.equal(inTime(2000, 2000, 20_000), 0.5);
+assert.deepEqual([inTime(3000, 2000, 20_000), inTime(1000, 2000, 20_000), inTime(2001, 2000, 0), inTime(2000, 2000, 0)], [0, 1, 0, 1]);
 
 // The agent is told, and told that a retry must be safe.
 const retryPrompt = buildPrompt(pay({ retries: 2, timeout: 5 }), "p.blueprint", "", simulate(pay({ retries: 2, timeout: 5 })));

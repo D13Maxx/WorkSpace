@@ -5,6 +5,8 @@
 // Only plain .ts imports, so `node scripts/test-blueprint.mjs` can test it directly.
 
 import { CONNECTORS, PARTS } from "./catalog.ts";
+// The two files use each other, only inside functions.
+import { FROM, play, type Scenario } from "./timeline.ts";
 
 export interface ConnectorType {
   id: string;
@@ -574,6 +576,20 @@ export function queueWait(own: number, perSecond: number, use: number, spots: nu
   return Math.max(0, line * shared * (use >= 1 ? turn : each + (turn - each) * Math.max(0, (use - 0.95) / 0.05)));
 }
 
+/** How much the time spent in a line varies (its variance, ms²), when the wait
+ *  is `waited` ms on average and the line moves at `perSecond`. */
+export const waitVaries = (waited: number, perSecond: number) => (waited > 0 && waited < Infinity && perSecond < Infinity ? (waited * 1000) / perSecond : 0);
+
+/** Share of calls answered before their caller gives up, when an answer takes
+ *  `answer` ms on average and varies by `varies` ms². Near the timeout some
+ *  make it and some do not. */
+export function inTime(answer: number, timeout: number, varies: number): number {
+  const off = (timeout - answer) / Math.sqrt(varies);
+  if (!(Math.abs(off) < 4)) return answer > timeout ? 0 : 1;
+  // The normal distribution, near enough.
+  return 1 / (1 + Math.exp(-1.7 * off));
+}
+
 /** Average time one try takes, ms, when `through` of them are taken in: one
  *  turned away is told at once, and no one waits past the timeout. */
 export const tryTime = (answer: number, network: number, through: number, timeout: number) =>
@@ -636,6 +652,8 @@ function flow(bp: Blueprint, scale: number, down: Set<string>, rounds = 100) {
   const wireLoad: Record<string, number> = {};
   /** The part each one waits on longest. */
   const waitsOn: Record<string, string> = {};
+  /** How much the time each part's answer takes varies, ms². */
+  const varies: Record<string, number> = {};
   for (let round = 0; round < rounds; round++) {
     let moved = 0;
     const settle = (now: Record<string, number>, key: string, to: number) => {
@@ -669,7 +687,8 @@ function flow(bp: Blueprint, scale: number, down: Set<string>, rounds = 100) {
       if (done.has(id) || visiting.has(id)) return;
       visiting.add(id);
       const s = stats[id];
-      const { own, errorRate } = nums.get(id)!;
+      const { own, errorRate, room } = nums.get(id)!;
+      varies[id] = waitVaries(s.latency - own, room);
       let calls = 0;
       let inside = 0;
       let longest = 0;
@@ -684,8 +703,8 @@ function flow(bp: Blueprint, scale: number, down: Set<string>, rounds = 100) {
         // Slow work nobody set a limit to is shown in full, as a finding of its
         // own; a part too full to answer in time answers no one.
         const capped = w.timeout !== undefined || to.served < to.load;
-        const late = capped && answer > timeoutOf(w);
-        settle(one, w.id, late ? 0 : to.ok);
+        settle(one, w.id, to.ok * (capped ? inTime(answer, timeoutOf(w), varies[w.to]) : 1));
+        varies[id] += w.calls * varies[w.to];
         const through = down.has(w.to) ? 0 : to.load > 0 ? to.served / to.load : 1;
         const retries = retriesOf(w, c);
         const spent = (each: number) => w.calls * (each * tries(one[w.id], retries) + retryDelay(one[w.id], retries));
@@ -748,54 +767,78 @@ export function calibrate(bp: Blueprint, measured: Record<string, Measured>): Re
   return result;
 }
 
-/** A part that retries alone can overload once it slows down. */
+/** What retries could do to a drawing that is fine without trouble. */
 interface Storm {
+  /** The part they fall on. */
   id: string;
-  /** Requests per second once every call to it fails, each tried to the end. */
-  surge: number;
-  /** Most tries of one call. */
-  tries: number;
-  /** When full it answers too late for callers that then try again, so it
-   *  stays full after whatever slowed it down has passed. */
-  lasts: boolean;
-  /** The wires into it that retry. */
+  /** The wires that retry, on the way to it. */
   wires: string[];
+  /** Requests per second once every call on the way fails, each tried to the end. */
+  surge: number;
+  /** Whether it stays down after the trouble has passed. */
+  lasts: boolean;
 }
 
-/** Where retries could turn a passing slowdown into an overload. */
-function storms(bp: Blueprint, { order, into, kinds, byId, demand, stats }: ReturnType<typeof flow>, scale: number): Storm[] {
-  const found: Storm[] = [];
-  const surge: Record<string, number> = {};
-  const room = (id: string) => value(bp, byId.get(id)!, "capacity") * Math.max(1, value(bp, byId.get(id)!, "replicas")) || Infinity;
-  for (const id of order) {
-    const p = byId.get(id)!;
-    surge[id] = value(bp, p, "source") * scale;
-    /** What still comes when it is full and every try runs to its timeout. */
-    let kept = surge[id];
-    let late = false;
-    const again: Wire[] = [];
-    for (const w of into.get(id) ?? []) {
-      const c = kinds.get(w.kind);
-      const sent = Math.min(surge[w.from] ?? 0, room(w.from)) * w.calls;
-      const n = 1 + retriesOf(w, c);
-      surge[id] += sent * n;
-      // A caller whose places are all taken by waiting calls sends no more.
-      const each = n * timeoutOf(w) + retryDelay(0, n - 1);
-      kept += c?.sync ? Math.min(sent, (holdsOf(bp, byId.get(w.from)!) * 1000) / each) * n : sent;
-      if (n === 1) continue;
-      again.push(w);
-      if ((holdsOf(bp, p) * 1000) / room(id) + c!.latency > timeoutOf(w)) late = true;
+/** Where retries could turn a passing trouble into an overload. Whether it lasts
+ *  is not a guess: the run over time is played through a burst of traffic and
+ *  through an outage, so the two cannot disagree. */
+function stormOf(bp: Blueprint, scale: number): Storm | null {
+  const g = graph(bp);
+  const retries = (w: Wire) => retriesOf(w, g.kinds.get(w.kind));
+  if (!g.wires.some(retries)) return null;
+  /** The wires that retry, on any way to `id`. */
+  const above = (id: string) => {
+    const seen = new Set([id]);
+    const found: string[] = [];
+    for (const at of seen) {
+      for (const w of g.into.get(at) ?? []) {
+        if (retries(w)) found.push(w.id);
+        seen.add(w.from);
+      }
     }
-    if (!again.length || !(demand[id] <= room(id)) || surge[id] <= room(id) || stats[id].load === 0) continue;
-    found.push({ id, surge: surge[id], tries: 1 + Math.max(...again.map((w) => retriesOf(w, kinds.get(w.kind)))), lasts: late && kept > room(id), wires: again.map((w) => w.id) });
+    return found;
+  };
+
+  const num = (id: string, key: Tunable) => value(bp, g.byId.get(id)!, key);
+  const room = (id: string) => num(id, "capacity") * Math.max(1, num(id, "replicas")) || Infinity;
+  const surge: Record<string, number> = {};
+  for (const id of g.order) {
+    surge[id] = num(id, "source") * scale;
+    for (const w of g.into.get(id) ?? []) surge[id] += Math.min(surge[w.from] ?? 0, room(w.from)) * w.calls * (1 + retries(w));
   }
-  return found;
+
+  const loaded = { ...bp, parts: bp.parts.map((p) => (value(bp, p, "source") > 0 ? { ...p, set: { ...p.set, source: value(bp, p, "source") * scale } } : p)) };
+  const calm = { ...loaded, wires: bp.wires.map((w) => ({ ...w, retries: undefined })) };
+  /** The last moment of a run, if it has not recovered by then. */
+  const stuck = (b: Blueprint, s: Pick<Scenario, "kind" | "scale" | "down">) => {
+    const { frames } = play(b, { ...s, seconds: 120 });
+    const before = frames.filter((f) => f.t < FROM).pop()!.ok;
+    const after = frames.filter((f) => f.t >= 110);
+    return after.reduce((sum, f) => sum + f.ok, 0) / after.length < before * 0.9 ? after[after.length - 1] : null;
+  };
+  const retried = [...new Set(g.wires.filter(retries).map((w) => w.to))];
+  // shortcut: the first 6 alone, and the bursts people try; more would slow every edit of a big drawing.
+  const outages = [retried, ...(retried.length > 1 ? retried.slice(0, 6).map((id) => [id]) : [])];
+  const troubles = [
+    ...[5, 2, 10].map((n) => ({ kind: "spike" as const, scale: n, down: new Set<string>() })),
+    ...outages.map((ids) => ({ kind: "outage" as const, scale: 1, down: new Set(ids) })),
+  ];
+  for (const trouble of troubles) {
+    const end = stuck(loaded, trouble);
+    // Down without them too: not the retries' doing.
+    if (!end || stuck(calm, trouble)) continue;
+    // The full part furthest along: those before it wait for it.
+    const id = g.order.filter((x) => end.parts[x].utilization >= 1 && above(x).length).pop() ?? retried[0];
+    return { id, wires: above(id), surge: surge[id], lasts: true };
+  }
+  const over = (id: string) => surge[id] / room(id);
+  const id = g.order.filter((x) => over(x) > 1 && above(x).length).sort((x, y) => over(y) - over(x))[0];
+  return id === undefined ? null : { id, wires: above(id), surge: surge[id], lasts: false };
 }
 
 /** Run the blueprint at `scale` times its load, with the `down` parts failed. */
 export function simulate(bp: Blueprint, scale = 1, down: Set<string> = new Set()): SimResult {
-  const now = flow(bp, scale, down);
-  const { stats, wireLoad, entries, wires, out, into, kinds, byId, demand, wanted, busy, waitsOn } = now;
+  const { stats, wireLoad, entries, wires, out, into, kinds, byId, demand, wanted, busy, waitsOn } = flow(bp, scale, down);
   const findings: Finding[] = [];
   const name = (id: string) => byId.get(id)?.label || id;
   const add = (level: Finding["level"], area: Finding["area"], text: string, parts: string[], fix?: Fix) =>
@@ -960,7 +1003,7 @@ export function simulate(bp: Blueprint, scale = 1, down: Set<string> = new Set()
     const tried = apply(bp);
     const next = flow(tried, scale, down);
     const after = next.entries.find((e) => e.part === entry);
-    return after && after.ok >= 0.99 && !storms(tried, next, scale).some((x) => x.lasts) ? { label: "Retry 2 times", apply } : undefined;
+    return after && after.ok >= 0.99 && !stormOf(tried, scale)?.lasts ? { label: "Retry 2 times", apply } : undefined;
   };
 
   // ---- scaling
@@ -1018,22 +1061,26 @@ export function simulate(bp: Blueprint, scale = 1, down: Set<string> = new Set()
       add("warning", "scale", `${name(p.id)} runs at ${Math.round(use * 100)}% of its limit: little room for a spike.`, [p.id], more);
     }
   }
-  for (const x of storms(bp, now, scale)) {
-    const limit = value(bp, byId.get(x.id)!, "capacity") * Math.max(1, value(bp, byId.get(x.id)!, "replicas"));
-    const text = `each call is sent up to ${x.tries} times, so ${rate(demand[x.id])} req/s can become ${rate(x.surge)} against a limit of ${rate(limit)}`;
-    if (!x.lasts) {
-      add("info", "scale", `If ${name(x.id)} fails for a while, retries pile on as it comes back: ${text}. It recovers, but more slowly.`, [x.id]);
-      continue;
+  // Already overloaded, or a part down: that is the finding, not what retries might do.
+  const storm = worst && worst.u <= 1 && !down.size ? stormOf(bp, scale) : null;
+  if (storm) {
+    const limit = value(bp, byId.get(storm.id)!, "capacity") * Math.max(1, value(bp, byId.get(storm.id)!, "replicas"));
+    const again = wires.filter((w) => storm.wires.includes(w.id));
+    const who = again.map((w) => `${name(w.from)} sends a failed call to ${name(w.to)} up to ${(w.retries ?? 0) + 1} times`).join(", and ");
+    const grows = limit > 0 && storm.surge > limit ? `, so ${rate(demand[storm.id])} req/s at ${name(storm.id)} can become ${rate(storm.surge)} against a limit of ${rate(limit)}` : "";
+    const ids = [storm.id, ...new Set(again.map((w) => w.from))];
+    if (!storm.lasts) {
+      add("info", "scale", `If ${name(storm.id)} fails for a while, retries pile on as it comes back: ${who}${grows}. It recovers, but more slowly.`, ids);
+    } else {
+      // The most tries that do not keep it down.
+      const withTries = (n: number) => (b: Blueprint) => ({ ...b, wires: b.wires.map((w) => (storm.wires.includes(w.id) ? { ...w, retries: Math.min(w.retries ?? 0, n) || undefined } : w)) });
+      let n = Math.max(...again.map((w) => w.retries ?? 0)) - 1;
+      while (n > 0 && stormOf(withTries(n)(bp), scale)?.lasts) n--;
+      add("warning", "scale", `Retries can keep ${name(storm.id)} down after a burst of traffic or a short failure: ${who}${grows}. Answers then come too late for callers that have given up, so the work is wasted and it does not recover by itself. Retry less, wait longer for an answer, or give it more room.`, ids, {
+        label: n > 0 ? `Retry ${n === 1 ? "once" : `${n} times`}` : "Do not retry",
+        apply: withTries(n),
+      });
     }
-    // The most tries that do not keep it down.
-    const withTries = (n: number) => (b: Blueprint) => ({ ...b, wires: b.wires.map((w) => (x.wires.includes(w.id) ? { ...w, retries: Math.min(w.retries ?? 0, n) || undefined } : w)) });
-    let n = x.tries - 2;
-    while (n > 0) {
-      const next = withTries(n)(bp);
-      if (!storms(next, flow(next, scale, down), scale).some((y) => y.id === x.id && y.lasts)) break;
-      n--;
-    }
-    add("warning", "scale", `Retries can keep ${name(x.id)} down: once it slows down, ${text}. By then it answers too late for callers that have given up, so it works for no one and stays full after the trouble has passed. Retry less, or give it more room.`, [x.id], { label: n ? `Retry ${n === 1 ? "once" : `${n} times`}` : "Do not retry", apply: withTries(n) });
   }
   // Before anything saturates, every part's load grows in step with the
   // traffic, so the first part to fill up sets how far the load can grow.
