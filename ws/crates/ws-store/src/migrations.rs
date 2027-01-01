@@ -12,6 +12,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (2, include_str!("../migrations/002_file_edits.sql")),
     (3, include_str!("../migrations/003_team_runs.sql")),
     (4, include_str!("../migrations/004_team_board.sql")),
+    (5, include_str!("../migrations/005_usage.sql")),
 ];
 
 /// The newest schema version this build understands.

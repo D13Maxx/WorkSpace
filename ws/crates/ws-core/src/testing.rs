@@ -214,6 +214,12 @@ impl ChatBackend for FakeBackend {
                 events.push(BackendEvent::Usage {
                     input_tokens: 10,
                     output_tokens: 20,
+                    details: ws_context::UsageDetails {
+                        cached_tokens: 4,
+                        reasoning_tokens: 5,
+                        cost: Some(0.25),
+                        ..ws_context::UsageDetails::default()
+                    },
                 });
                 events.push(BackendEvent::RawPayload(raw_payload_for(&whole, None)));
                 events.push(BackendEvent::Done {

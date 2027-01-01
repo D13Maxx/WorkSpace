@@ -5,9 +5,10 @@ import { latestWorkers, retryReason, teamChat } from "./agents";
 import { gone, goneFromTeam } from "./models";
 import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { api, ask, claudeFirst, pickFolder, preferredModel, rememberModel, type BoardEntry, type ContextView, type HelperLog, type ModelOption, type TeamLine, type Thread, type TurnEvent } from "./api";
+import { api, ask, claudeFirst, pickFolder, preferredModel, rememberModel, type BoardEntry, type ContextView, type HelperLog, type ModelOption, type TeamLine, type Thread, type TurnEvent, type UsageLine } from "./api";
 import { Sidebar } from "./components/Sidebar";
 import { Composer } from "./components/Composer";
+import { ChatUsage } from "./components/Usage";
 import { MessageList } from "./components/MessageList";
 import { Inspector } from "./components/Inspector";
 import { Settings } from "./components/Settings";
@@ -368,6 +369,16 @@ export default function App() {
   // The team's shared board, read again whenever a write shows in the chat.
   const boardWrites = team.filter((m) => m.what === "board").length;
   const [teamBoard, setTeamBoard] = useState<BoardEntry[]>([]);
+  // What the open chat has used and cost, read again after each reply.
+  const [usage, setUsage] = useState<{ conversation: string; lines: UsageLine[] } | null>(null);
+  const refreshUsage = useCallback(
+    (conversation: string) => api.chatUsage(conversation).then((lines) => setUsage({ conversation, lines }), () => setUsage(null)),
+    [],
+  );
+  useEffect(() => {
+    if (active) void refreshUsage(active);
+  }, [active, refreshUsage]);
+  const usageLines = usage && usage.conversation === active ? usage.lines : [];
   useEffect(() => {
     if (!active) return setTeamBoard([]);
     api.teamBoard(active).then(setTeamBoard, () => setTeamBoard([]));
@@ -547,6 +558,9 @@ export default function App() {
                 // on every update and never settles.
                 startedAt: previous?.startedAt ?? performance.now(),
               }));
+              break;
+            case "usage":
+              void refreshUsage(conversation);
               break;
             case "text_delta":
               // The first word means prefill is over.
@@ -923,6 +937,7 @@ export default function App() {
             busy={busy}
             team={team}
             board={teamBoard}
+            usage={usageLines}
             questions={questions}
             onReply={reply}
             onNote={
@@ -1135,6 +1150,7 @@ export default function App() {
                 ))}
               </select>
             </header>
+            <ChatUsage lines={usageLines} modelNames={modelNames} />
 
             <MessageList
               messages={thread.messages}

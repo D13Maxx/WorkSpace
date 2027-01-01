@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { board, villain, workerLabels, type BoardStatus, type TeamItem, type Worker, type WorkerStatus } from "../agents";
-import { api, ask, type BoardEntry, type ChangedFile, type WorkerCopy } from "../api";
+import { api, ask, type BoardEntry, type ChangedFile, type UsageLine, type WorkerCopy } from "../api";
+import { cachedShare, inShort, kinds, total } from "../usage";
 import { Step } from "./HelperPanel";
 import { ToolArgs } from "./ToolArgs";
 import { I, Icon } from "./icons";
@@ -65,6 +66,7 @@ export function AgentView({
   busy,
   team,
   board,
+  usage,
   questions,
   onReply,
   onNote,
@@ -78,6 +80,8 @@ export function AgentView({
   team: TeamItem[];
   /** The shared board of the chat's latest team run. */
   board: BoardEntry[];
+  /** What the chat has used and cost. */
+  usage: UsageLine[];
   /** The lead's questions waiting on the user. */
   questions: { callId: string; text: string }[];
   onReply: (callId: string, text: string) => void;
@@ -147,7 +151,7 @@ export function AgentView({
       ) : (
         <div className="agent-grid">
           {workers.map((w) => (
-            <Pane key={w.dispatch} worker={w} label={labels.get(w.dispatch) ?? w.agent} onAnswer={onAnswer} onMerged={onMerged} />
+            <Pane key={w.dispatch} worker={w} label={labels.get(w.dispatch) ?? w.agent} usage={usage.filter((u) => u.dispatch === w.dispatch)} onAnswer={onAnswer} onMerged={onMerged} />
           ))}
         </div>
       )}
@@ -390,14 +394,17 @@ function Approval({
 function Pane({
   worker: w,
   label,
+  usage,
   onAnswer,
   onMerged,
 }: {
   worker: Worker;
   label: string;
+  usage: UsageLine[];
   onAnswer: (callId: string, approved: boolean) => void;
   onMerged: () => void;
 }) {
+  const used = total(usage);
   const log = useRef<HTMLDivElement>(null);
   // Follow new steps, unless the user scrolled up to read.
   const pinned = useRef(true);
@@ -417,6 +424,7 @@ function Pane({
         </span>
         <span className="muted agent-meta">
           {w.model} · {w.steps} step{w.steps === 1 ? "" : "s"}
+          {usage.length > 0 && <span title={[kinds(used), cachedShare(used)].filter(Boolean).join(" · ")}> · {inShort(used)}</span>}
         </span>
       </header>
       <details className="helper-brief">

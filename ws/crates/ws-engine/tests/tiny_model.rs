@@ -402,6 +402,7 @@ async fn generation_produces_text_and_one_terminal_event() {
             BackendEvent::Usage {
                 input_tokens,
                 output_tokens,
+                ..
             } => Some((*input_tokens, *output_tokens)),
             _ => None,
         })

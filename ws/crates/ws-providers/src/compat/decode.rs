@@ -9,9 +9,10 @@
 //! would faithfully replay a field the next server has never heard of.
 
 use serde_json::{Value, json};
-use ws_context::{BackendError, BackendEvent, StopReason};
+use ws_context::{BackendError, BackendEvent, StopReason, UsageDetails};
 
 use crate::sse::SseEvent;
+use crate::usage::take;
 
 /// Delta fields used by servers that expose reasoning. None is standard, and
 /// none is replayable; they exist only so the user can see the thinking.
@@ -34,6 +35,7 @@ pub struct CompatDecoder {
     reasoning: String,
     input_tokens: u32,
     output_tokens: u32,
+    details: UsageDetails,
     stop_reason: Option<StopReason>,
     calls: std::collections::BTreeMap<u64, Call>,
     started: bool,
@@ -50,6 +52,7 @@ impl CompatDecoder {
             reasoning: String::new(),
             input_tokens: 0,
             output_tokens: 0,
+            details: UsageDetails::default(),
             stop_reason: None,
             calls: std::collections::BTreeMap::new(),
             started: false,
@@ -111,6 +114,7 @@ impl CompatDecoder {
             out.push(BackendEvent::Usage {
                 input_tokens: self.input_tokens,
                 output_tokens: self.output_tokens,
+                details: self.details,
             });
         }
         out.push(BackendEvent::RawPayload(self.raw_payload()));
@@ -217,11 +221,33 @@ impl CompatDecoder {
         }
 
         if let Some(usage) = value.get("usage").filter(|u| !u.is_null()) {
-            if let Some(t) = usage.get("prompt_tokens").and_then(Value::as_u64) {
-                self.input_tokens = t as u32;
-            }
-            if let Some(t) = usage.get("completion_tokens").and_then(Value::as_u64) {
-                self.output_tokens = t as u32;
+            take(usage, "/prompt_tokens", &mut self.input_tokens);
+            take(usage, "/completion_tokens", &mut self.output_tokens);
+            let d = &mut self.details;
+            take(
+                usage,
+                "/prompt_tokens_details/cached_tokens",
+                &mut d.cached_tokens,
+            );
+            take(
+                usage,
+                "/prompt_tokens_details/cache_write_tokens",
+                &mut d.cache_write_tokens,
+            );
+            take(
+                usage,
+                "/completion_tokens_details/reasoning_tokens",
+                &mut d.reasoning_tokens,
+            );
+            // OpenRouter says what it charged. With the user's own provider
+            // key that is only its fee: the provider's bill comes on top.
+            if let Some(cost) = usage.get("cost").and_then(Value::as_f64) {
+                let own_key = usage.get("is_byok").and_then(Value::as_bool) == Some(true);
+                let upstream = usage
+                    .pointer("/cost_details/upstream_inference_cost")
+                    .and_then(Value::as_f64)
+                    .filter(|_| own_key);
+                d.cost = Some(cost + upstream.unwrap_or(0.0));
             }
         }
 

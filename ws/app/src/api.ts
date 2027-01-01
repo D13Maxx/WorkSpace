@@ -207,6 +207,26 @@ export interface ModelChoice {
   model_id: string;
 }
 
+/** Replies added up: what they used and cost. */
+export interface UsageLine {
+  /** Null: outside any chat (the Workshop). */
+  conversation: string | null;
+  title: string | null;
+  /** The team member and its task; empty for the chat's own model. */
+  worker: string;
+  dispatch: string;
+  backend: string;
+  model_id: string;
+  input_tokens: number;
+  cached_tokens: number;
+  /** Reasoning included. */
+  output_tokens: number;
+  reasoning_tokens: number;
+  /** US dollars, as the provider reported; null when it did not. */
+  cost: number | null;
+  unpriced_tokens: number;
+}
+
 export interface RoleModel {
   role: string;
   description: string;
@@ -300,7 +320,8 @@ export type TurnEvent =
     }
   | { type: "text_delta"; text: string }
   | { type: "reasoning_delta"; text: string }
-  | { type: "usage"; input_tokens: number; output_tokens: number }
+  /** A reply's tokens and cost, the chat's or a worker's, were saved. */
+  | { type: "usage" }
   | { type: "tool_call"; call_id: string; name: string; args: string }
   | { type: "approval_required"; call_id: string; name: string; args: string }
   | { type: "tool_result"; call_id: string; is_error: boolean; text: string }
@@ -555,6 +576,9 @@ export const api = {
     invoke<boolean>("answer_question", { callId, answer }),
 
   /** Tell the team working in a chat something, mid-run; returns the saved line. */
+  chatUsage: (conversation: string) => invoke<UsageLine[]>("chat_usage", { conversation }),
+  /** `since`: unix seconds. */
+  usageSince: (since: number) => invoke<UsageLine[]>("usage_since", { since }),
   teamNote: (conversation: string, text: string) => invoke<TeamLine>("team_note", { conversation, text }),
   /** Chats whose team run was cut off when Workspace closed. */
   interruptedTeamRuns: () => invoke<string[]>("interrupted_team_runs"),

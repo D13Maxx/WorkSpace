@@ -11,9 +11,12 @@
 //! Anthropic thinking block before its signature arrives.
 
 use serde_json::{Value, json};
-use ws_context::{BackendError, BackendEvent, ProviderKind, ProviderOpaque, StopReason};
+use ws_context::{
+    BackendError, BackendEvent, ProviderKind, ProviderOpaque, StopReason, UsageDetails,
+};
 
 use crate::sse::SseEvent;
+use crate::usage::take;
 
 #[derive(Debug)]
 pub struct OpenAiDecoder {
@@ -25,6 +28,7 @@ pub struct OpenAiDecoder {
     opaque_position: u32,
     input_tokens: u32,
     output_tokens: u32,
+    details: UsageDetails,
     stop_reason: Option<StopReason>,
     started: bool,
     done: bool,
@@ -40,6 +44,7 @@ impl OpenAiDecoder {
             opaque_position: 0,
             input_tokens: 0,
             output_tokens: 0,
+            details: UsageDetails::default(),
             stop_reason: None,
             started: false,
             done: false,
@@ -167,14 +172,24 @@ impl OpenAiDecoder {
 
     fn on_completed(&mut self, v: &Value) -> Vec<BackendEvent> {
         if let Some(usage) = v.pointer("/response/usage") {
-            self.input_tokens = usage
-                .get("input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(u64::from(self.input_tokens)) as u32;
-            self.output_tokens = usage
-                .get("output_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(u64::from(self.output_tokens)) as u32;
+            take(usage, "/input_tokens", &mut self.input_tokens);
+            take(usage, "/output_tokens", &mut self.output_tokens);
+            let d = &mut self.details;
+            take(
+                usage,
+                "/input_tokens_details/cached_tokens",
+                &mut d.cached_tokens,
+            );
+            take(
+                usage,
+                "/input_tokens_details/cache_write_tokens",
+                &mut d.cache_write_tokens,
+            );
+            take(
+                usage,
+                "/output_tokens_details/reasoning_tokens",
+                &mut d.reasoning_tokens,
+            );
         }
 
         // `incomplete` carries a reason such as hitting the output cap.
@@ -202,6 +217,7 @@ impl OpenAiDecoder {
             out.push(BackendEvent::Usage {
                 input_tokens: self.input_tokens,
                 output_tokens: self.output_tokens,
+                details: self.details,
             });
         }
         out.push(BackendEvent::RawPayload(self.raw_payload()));

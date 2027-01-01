@@ -122,6 +122,7 @@ fn usage_arriving_after_the_finish_reason_is_still_counted() {
         BackendEvent::Usage {
             input_tokens,
             output_tokens,
+            ..
         } => Some((*input_tokens, *output_tokens)),
         _ => None,
     });

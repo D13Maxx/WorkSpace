@@ -144,6 +144,8 @@ pub fn run() {
             commands::interrupted_team_runs,
             commands::end_team_run,
             commands::team_board,
+            commands::chat_usage,
+            commands::usage_since,
             commands::approval_rules,
             commands::set_approval_rules,
             commands::mcp_status,

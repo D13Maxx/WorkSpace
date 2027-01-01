@@ -8,6 +8,8 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use ws_context::{BackendRequest, Part, RenderedMessage, Role, ThinkingMode};
 
+use crate::is_conversation;
+
 /// The `anthropic-version` header value this build targets.
 pub const API_VERSION: &str = "2023-06-01";
 
@@ -154,6 +156,11 @@ pub fn build_body(req: &BackendRequest, stream: bool) -> Value {
             .map(|t| json!({"name": t.name, "description": t.description, "input_schema": t.input_schema}))
             .collect();
     }
+    // Claude caches only when asked. This moves along as the chat grows, so
+    // each step reads all but its newest part from the cache.
+    if is_conversation(req) {
+        body["cache_control"] = json!({"type": "ephemeral"});
+    }
     if let Some(thinking) = thinking_value(req.thinking) {
         body["thinking"] = thinking;
         // Thinking requires temperature to be left at its default; the API
@@ -194,6 +201,14 @@ mod tests {
             role: Role::User,
             parts: vec![Part::text(text)],
         }
+    }
+
+    #[test]
+    fn a_conversation_is_cached_and_a_single_question_is_not() {
+        let once = build_body(&request(vec![user("hi")], None), true);
+        assert!(once.get("cache_control").is_none());
+        let chat = build_body(&request(vec![user("hi"), user("and?")], None), true);
+        assert_eq!(chat["cache_control"], json!({"type": "ephemeral"}));
     }
 
     #[test]

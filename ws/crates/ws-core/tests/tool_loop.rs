@@ -449,6 +449,37 @@ Read what you are told.
 }
 
 #[tokio::test]
+async fn what_the_lead_and_each_worker_use_is_kept_apart() {
+    let h = harness_with(
+        vec![
+            dispatch("d1", "worker"),
+            Scripted::Text(vec!["done".to_owned()]),
+            Scripted::Text(vec!["all done".to_owned()]),
+        ],
+        worker_agents(),
+    );
+    let conv = h.conversation();
+    run(&h, conv, true).await;
+    let lines = h.store.lock().unwrap().chat_usage(conv).unwrap();
+    let who: Vec<_> = lines
+        .iter()
+        .map(|l| (l.worker.as_str(), l.dispatch.as_str(), l.cost))
+        .collect();
+    // The fake charges for text replies, and says nothing for tool calls.
+    assert!(who.contains(&("worker", "d1", Some(0.25))), "{who:?}");
+    assert!(who.contains(&("", "", Some(0.25))), "{who:?}");
+    let worker = lines.iter().find(|l| l.worker == "worker").unwrap();
+    assert_eq!(
+        (
+            worker.input_tokens,
+            worker.output_tokens,
+            worker.reasoning_tokens
+        ),
+        (10, 20, 5)
+    );
+}
+
+#[tokio::test]
 async fn workers_dispatched_together_can_message_each_other() {
     let post = |id: &str, text: &str| {
         Scripted::calls(

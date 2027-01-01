@@ -165,8 +165,10 @@ fn clip(text: &str) -> String {
     }
 }
 
-/// Cut a helper's history down to `budget` tokens (estimated) by replacing the
-/// oldest tool results with a note. The newest message is never touched, since
+/// Cut a helper's history that is over `budget` tokens (estimated) down to
+/// three quarters of it, by replacing the oldest tool results with a note.
+/// Well under, so it happens now and then: each cut changes the start of the
+/// prompt, and the provider's cache of it is lost. The newest message is never touched, since
 /// the model is about to read it.
 fn trim_history(messages: &mut [RenderedMessage], budget: u32) {
     use ws_context::TokenCounter as _;
@@ -180,9 +182,13 @@ fn trim_history(messages: &mut [RenderedMessage], budget: u32) {
         _ => 0,
     };
     let mut total: u32 = messages.iter().flat_map(|m| &m.parts).map(size).sum();
+    if total <= budget {
+        return;
+    }
+    let target = budget / 4 * 3;
     let last = messages.len().saturating_sub(1);
     for part in messages.iter_mut().take(last).flat_map(|m| &mut m.parts) {
-        if total <= budget {
+        if total <= target {
             return;
         }
         if let Part::ToolResult { content, .. } = part {
@@ -229,26 +235,35 @@ async fn start_reply(
     .boxed())
 }
 
+/// A reply's tokens: in, out, and what they are made of.
+type Used = (u32, u32, ws_context::UsageDetails);
+
 /// Send `request` and gather the reply's text; the error is the backend's message.
 async fn collect_text(
     backend: &dyn ChatBackend,
     request: BackendRequest,
     cancel: &CancellationToken,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<(String, Option<Used>), String> {
     use futures_util::StreamExt as _;
     let mut stream = start_reply(backend, request, cancel)
         .await
         .map_err(|e| e.to_string())?;
     let mut text = String::new();
+    let mut used = None;
     while let Some(event) = stream.next().await {
         match event {
             BackendEvent::TextDelta(t) => text.push_str(&t),
+            BackendEvent::Usage {
+                input_tokens,
+                output_tokens,
+                details,
+            } => used = Some((input_tokens, output_tokens, details)),
             BackendEvent::Error(e) => return Err(e.to_string()),
             BackendEvent::Done { .. } => break,
             _ => {}
         }
     }
-    Ok(text)
+    Ok((text, used))
 }
 
 pub struct Orchestrator {
@@ -879,11 +894,39 @@ impl Orchestrator {
             blobs: BTreeMap::new(),
             tools: Vec::new(),
         };
-        let text = collect_text(backend.as_ref(), request, cancel).await?;
+        let (text, used) = collect_text(backend.as_ref(), request, cancel).await?;
+        self.spent(None, "", "", model, used);
         if text.trim().is_empty() {
             return Err(format!("{model} returned nothing"));
         }
         Ok(text)
+    }
+
+    /// Keep what a reply used, for the cost tracker. Returns whether there is
+    /// anything new to show. Failing to is not worth failing a turn over.
+    fn spent(
+        &self,
+        conversation: Option<ConvId>,
+        worker: &str,
+        dispatch: &str,
+        model: &ModelRef,
+        used: Option<Used>,
+    ) -> bool {
+        let Some((input_tokens, output_tokens, details)) = used else {
+            return false;
+        };
+        let spent = ws_store::Spent {
+            conversation,
+            worker,
+            dispatch,
+            model,
+            input_tokens,
+            output_tokens,
+            details,
+        };
+        self.with_store(|s| Ok(s.record_usage(&spent)?))
+            .inspect_err(|e| tracing::warn!(error = %e, "could not keep a reply's usage"))
+            .is_ok()
     }
 
     /// Ask a model to summarise the evicted prefix.
@@ -924,12 +967,13 @@ impl Orchestrator {
             tools: Vec::new(),
         };
 
-        let text = collect_text(backend.as_ref(), request, cancel)
+        let (text, used) = collect_text(backend.as_ref(), request, cancel)
             .await
             .map_err(|message| CoreError::SummaryFailed {
                 model: writer.clone(),
                 message,
             })?;
+        self.spent(Some(conv), "", "", &writer, used);
 
         if text.trim().is_empty() {
             return Err(CoreError::SummaryFailed {
@@ -2114,6 +2158,7 @@ impl Orchestrator {
             let mut failed = None;
             let mut dropped = false;
             let mut busy = false;
+            let mut used: Option<Used> = None;
             let mut stream = match start_reply(backend.as_ref(), request, cancel).await {
                 Ok(s) => Some(s),
                 Err(e) => {
@@ -2147,6 +2192,11 @@ impl Orchestrator {
                             args: args_delta,
                         }),
                     },
+                    BackendEvent::Usage {
+                        input_tokens,
+                        output_tokens,
+                        details,
+                    } => used = Some((input_tokens, output_tokens, details)),
                     BackendEvent::Done { stop_reason } => {
                         stop = stop_reason;
                         break;
@@ -2159,6 +2209,9 @@ impl Orchestrator {
                     }
                     _ => {}
                 }
+            }
+            if self.spent(Some(conv), agent, &call.call_id, &target, used) {
+                let _ = events.send(TurnEvent::Usage).await;
             }
             if let Some(error) = failed {
                 if cancel.is_cancelled() {
@@ -2552,6 +2605,7 @@ impl Orchestrator {
         let mut stop = StopReason::EndTurn;
         let mut failure: Option<String> = None;
         let mut dropped = false;
+        let mut used: Option<Used> = None;
         let mut last_checkpoint = Instant::now();
 
         while let Some(event) = stream.next().await {
@@ -2582,14 +2636,8 @@ impl Orchestrator {
                 BackendEvent::Usage {
                     input_tokens,
                     output_tokens,
-                } => {
-                    let _ = events
-                        .send(TurnEvent::Usage {
-                            input_tokens,
-                            output_tokens,
-                        })
-                        .await;
-                }
+                    details,
+                } => used = Some((input_tokens, output_tokens, details)),
                 BackendEvent::Done { stop_reason } => {
                     stop = stop_reason;
                     break;
@@ -2632,6 +2680,10 @@ impl Orchestrator {
                     tracing::warn!(error = %e, "could not checkpoint draft");
                 }
             }
+        }
+
+        if self.spent(Some(conv), "", "", &target, used) {
+            let _ = events.send(TurnEvent::Usage).await;
         }
 
         // Cancellation is reported by the backend as Done{Cancelled}, but the
@@ -2926,15 +2978,26 @@ mod tests {
     #[test]
     fn the_oldest_tool_results_go_first_and_the_newest_message_stays() {
         let big = "x".repeat(30_000); // about 11k tokens each
-        let mut messages = vec![result(&big), result(&big), result(&big)];
-        trim_history(&mut messages, 25_000);
+        let mut messages = vec![result(&big); 5];
+        trim_history(&mut messages, 50_000);
         assert_eq!(text_of(&messages[0]), DROPPED, "oldest is dropped");
-        assert_eq!(text_of(&messages[1]).len(), 30_000, "stops once it fits");
-        assert_eq!(text_of(&messages[2]).len(), 30_000, "newest is kept");
+        assert_eq!(text_of(&messages[1]), DROPPED, "with room to spare");
+        assert_eq!(
+            text_of(&messages[2]).len(),
+            30_000,
+            "stops at three quarters"
+        );
+        assert_eq!(text_of(&messages[4]).len(), 30_000, "newest is kept");
+
+        // So the next steps leave the start, and the cache of it, alone.
+        messages.push(result(&big));
+        let before = messages.clone();
+        trim_history(&mut messages, 50_000);
+        assert_eq!(messages, before);
 
         trim_history(&mut messages, 1);
-        assert_eq!(text_of(&messages[1]), DROPPED);
-        assert_eq!(text_of(&messages[2]).len(), 30_000, "never the newest");
+        assert_eq!(text_of(&messages[4]), DROPPED);
+        assert_eq!(text_of(&messages[5]).len(), 30_000, "never the newest");
     }
 
     #[test]

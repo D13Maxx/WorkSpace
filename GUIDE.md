@@ -43,6 +43,24 @@ Model ids are never hardcoded. Anything the provider does not report a context
 window for is marked *unprofiled* and uses conservative defaults until you set
 real values.
 
+### What it costs
+
+Under a chat's title is what it has used so far, updated after every reply.
+Open it to see the lead and each worker apart, with their models; a worker's
+card shows its own. **Settings → Usage** adds up today, 7 days or 30 days, by
+model and by chat, the Workshop's own requests included.
+
+A cost is only ever what the provider says it charged, never an estimate.
+OpenRouter says it with each reply. Anthropic, OpenAI, Gemini, a local model and
+most other endpoints do not, so for those you see the tokens: input, output and
+reasoning. Counting starts with the version that added it, a reply you stop may
+be missing, and deleting a chat keeps what it cost in the totals.
+
+An agent sends the whole conversation again at every step, so Workspace has
+providers reuse what they have already read, at a lower price: it asks Claude
+models to cache, and keeps each OpenRouter chat and worker with one provider,
+where its cache is. **Cached** is the share of the input that was read that way.
+
 ## Agent teams
 
 Tick **Coordinate** under the message box before you send. The model you chat
