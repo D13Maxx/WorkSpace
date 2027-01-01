@@ -171,7 +171,10 @@ impl ChatBackend for CompatBackend {
         cancel: CancellationToken,
     ) -> Result<BoxStream<'static, BackendEvent>, BackendError> {
         let headers = self.headers()?;
-        let body = build_body(&request, true);
+        let mut body = build_body(&request, true);
+        if is_openrouter(self.base()) {
+            keep_cached(&mut body, &request);
+        }
 
         let resp = post_with_retry(
             &self.http,
@@ -193,11 +196,36 @@ impl ChatBackend for CompatBackend {
 /// model it knows; its `/models/user` has the ones this key may use, without
 /// those the account's privacy settings and guardrails refuse.
 fn list_paths(base: &str) -> &'static [&'static str] {
-    let host = host(base);
-    if host == "openrouter.ai" || host.ends_with(".openrouter.ai") {
+    if is_openrouter(base) {
         &["/models/user", "/models"]
     } else {
         &["/models"]
+    }
+}
+
+fn is_openrouter(base: &str) -> bool {
+    let host = host(base);
+    host == "openrouter.ai" || host.ends_with(".openrouter.ai")
+}
+
+/// Have OpenRouter reuse what it has already read of a conversation. It sends
+/// requests with one session id to one provider, whose cache then has the
+/// earlier steps; Claude models also have to be asked to cache at all.
+fn keep_cached(body: &mut serde_json::Value, req: &BackendRequest) {
+    if !crate::is_conversation(req) {
+        return;
+    }
+    // A chat's or worker's first message stays its first, and its id is random.
+    if let Some(first) = req.view.messages.first() {
+        body["session_id"] = serde_json::json!(first.source_id.to_string());
+    }
+    if req
+        .model
+        .model_id
+        .trim_start_matches('~')
+        .starts_with("anthropic/")
+    {
+        body["cache_control"] = serde_json::json!({"type": "ephemeral"});
     }
 }
 
@@ -442,6 +470,47 @@ mod tests {
         );
         assert_eq!(list_paths("http://localhost:8080/v1"), ["/models"]);
         assert_eq!(list_paths("https://notopenrouter.ai/v1"), ["/models"]);
+    }
+
+    #[test]
+    fn openrouter_is_asked_to_reuse_a_conversations_cache() {
+        let first = ws_context::MsgId::new();
+        let message = |id| ws_context::RenderedMessage {
+            source_id: id,
+            role: ws_context::Role::User,
+            parts: vec![ws_context::Part::text("hi")],
+        };
+        let sent = |model: &str, messages| {
+            let req = BackendRequest {
+                model: ModelRef::new("openrouter", model),
+                view: ws_context::RenderedView {
+                    system: None,
+                    messages,
+                },
+                max_output_tokens: 10,
+                thinking: ws_context::ThinkingMode::Off,
+                raw_payloads: BTreeMap::new(),
+                blobs: BTreeMap::new(),
+                tools: Vec::new(),
+            };
+            let mut body = serde_json::json!({});
+            keep_cached(&mut body, &req);
+            body
+        };
+        let two = || vec![message(first), message(ws_context::MsgId::new())];
+        let claude = sent("anthropic/claude-sonnet-5.6", two());
+        assert_eq!(claude["session_id"], first.to_string());
+        assert_eq!(claude["cache_control"]["type"], "ephemeral");
+        // The rest cache by themselves, once they stay with one provider.
+        let other = sent("deepseek/deepseek-v4.1-flash-1214", two());
+        assert_eq!(other, serde_json::json!({"session_id": first.to_string()}));
+        // A single question is never asked again.
+        assert_eq!(
+            sent("anthropic/claude-sonnet-5.6", vec![message(first)]),
+            serde_json::json!({})
+        );
+        assert!(is_openrouter("https://openrouter.ai/api/v1"));
+        assert!(!is_openrouter("https://api.groq.com/openai/v1"));
     }
 
     #[test]

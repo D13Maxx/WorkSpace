@@ -13,6 +13,7 @@ pub mod openai;
 pub mod retry;
 pub mod sse;
 pub mod stream;
+mod usage;
 
 pub use anthropic::{AnthropicBackend, AnthropicDecoder};
 pub use compat::{CompatBackend, CompatConfig, CompatDecoder};
@@ -21,3 +22,9 @@ pub use openai::{OpenAiBackend, OpenAiDecoder};
 pub use retry::RetryPolicy;
 pub use sse::{SseEvent, SseParser};
 pub use stream::StreamDecoder;
+
+/// Whether the same prompt will be sent again with more added. A single
+/// question will not, so storing it in a cache would only cost extra.
+pub(crate) fn is_conversation(req: &ws_context::BackendRequest) -> bool {
+    !req.tools.is_empty() || req.view.messages.len() > 1
+}

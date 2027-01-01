@@ -12,6 +12,7 @@ import {
   type ModelProfile,
 } from "../api";
 import { LocalModelSection } from "./LocalModel";
+import { UsageSection } from "./Usage";
 import { Languages } from "./Languages";
 import { McpSection, SkillsSection } from "./Addons";
 import { setVimEnabled, vimEnabled } from "../vim";
@@ -866,6 +867,7 @@ export function Settings({ onClose, models, onModelsChanged }: Props) {
     { id: "compat", group: "models", label: "OpenAI-compatible endpoints", about: "llama.cpp, vLLM, gateways", body: () => <CompatSection onChanged={refreshBackends} /> },
     { id: "local", group: "models", label: "Local model", about: "Run a model on this PC", body: () => <LocalModelSection onChanged={onModelsChanged} /> },
     { id: "profiles", group: "models", label: "Model profiles", about: "Context size, output and vision per model", body: () => <ProfileSection models={models} onSaved={onModelsChanged} /> },
+    { id: "usage", group: "models", label: "Usage", about: "Tokens and cost, by model and by chat", body: () => <UsageSection models={models} /> },
     { id: "team", group: "agents", label: "Team mode", about: "The lead, and each worker's model and fallbacks", body: () => <TeamSection models={models} /> },
     { id: "approvals", group: "agents", label: "Approval rules", about: "What agents may do without asking", body: () => <ApprovalRulesSection /> },
     { id: "skills", group: "agents", label: "Skills", about: "/commands the agent can run", body: () => <SkillsSection /> },

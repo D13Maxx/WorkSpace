@@ -19,9 +19,12 @@
 
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use ws_context::{BackendError, BackendEvent, ProviderKind, ProviderOpaque, StopReason};
+use ws_context::{
+    BackendError, BackendEvent, ProviderKind, ProviderOpaque, StopReason, UsageDetails,
+};
 
 use crate::sse::SseEvent;
+use crate::usage::take;
 
 /// Block types whose content must be replayed verbatim to the provider.
 fn is_provider_native(block_type: &str) -> bool {
@@ -72,6 +75,7 @@ pub struct AnthropicDecoder {
     stop_reason: Option<StopReason>,
     input_tokens: u32,
     output_tokens: u32,
+    details: UsageDetails,
     /// Set once any content has been emitted, which forbids a retry.
     started: bool,
     done: bool,
@@ -89,6 +93,7 @@ impl AnthropicDecoder {
             stop_reason: None,
             input_tokens: 0,
             output_tokens: 0,
+            details: UsageDetails::default(),
             started: false,
             done: false,
         }
@@ -166,14 +171,7 @@ impl AnthropicDecoder {
 
     fn on_message_start(&mut self, v: &Value) -> Vec<BackendEvent> {
         if let Some(usage) = v.pointer("/message/usage") {
-            self.input_tokens = usage
-                .get("input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as u32;
-            self.output_tokens = usage
-                .get("output_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as u32;
+            self.on_usage(usage);
         }
         // Trust the model id the response reports over the one requested: an
         // alias like "-latest" resolves to a concrete id, and replay must be
@@ -322,18 +320,33 @@ impl AnthropicDecoder {
         }
         let mut out = Vec::new();
         if let Some(usage) = v.get("usage") {
-            if let Some(t) = usage.get("output_tokens").and_then(Value::as_u64) {
-                self.output_tokens = t as u32;
-            }
-            if let Some(t) = usage.get("input_tokens").and_then(Value::as_u64) {
-                self.input_tokens = t as u32;
-            }
+            self.on_usage(usage);
+            let d = self.details;
             out.push(BackendEvent::Usage {
-                input_tokens: self.input_tokens,
+                // Its own count leaves out what was read from or stored in the cache.
+                input_tokens: self.input_tokens + d.cached_tokens + d.cache_write_tokens,
                 output_tokens: self.output_tokens,
+                details: d,
             });
         }
         out
+    }
+
+    fn on_usage(&mut self, usage: &Value) {
+        take(usage, "/input_tokens", &mut self.input_tokens);
+        take(usage, "/output_tokens", &mut self.output_tokens);
+        let d = &mut self.details;
+        take(usage, "/cache_read_input_tokens", &mut d.cached_tokens);
+        take(
+            usage,
+            "/cache_creation_input_tokens",
+            &mut d.cache_write_tokens,
+        );
+        take(
+            usage,
+            "/output_tokens_details/thinking_tokens",
+            &mut d.reasoning_tokens,
+        );
     }
 
     fn on_message_stop(&mut self) -> Vec<BackendEvent> {

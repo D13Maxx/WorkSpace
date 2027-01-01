@@ -151,6 +151,7 @@ pub fn generate(
     emit(BackendEvent::Usage {
         input_tokens: total,
         output_tokens: generated,
+        details: ws_context::UsageDetails::default(),
     });
 
     Ok(stop_reason)

@@ -18,9 +18,12 @@
 //!   mislabel content and drop signatures from ordinary parts.
 
 use serde_json::{Value, json};
-use ws_context::{BackendError, BackendEvent, ProviderKind, ProviderOpaque, StopReason};
+use ws_context::{
+    BackendError, BackendEvent, ProviderKind, ProviderOpaque, StopReason, UsageDetails,
+};
 
 use crate::sse::SseEvent;
+use crate::usage::take;
 
 /// How an accumulated part is being built, so consecutive text fragments merge
 /// rather than producing one part per chunk.
@@ -43,6 +46,7 @@ pub struct GeminiDecoder {
     opaque_position: u32,
     input_tokens: u32,
     output_tokens: u32,
+    details: UsageDetails,
     stop_reason: Option<StopReason>,
     started: bool,
     done: bool,
@@ -59,6 +63,7 @@ impl GeminiDecoder {
             opaque_position: 0,
             input_tokens: 0,
             output_tokens: 0,
+            details: UsageDetails::default(),
             stop_reason: None,
             started: false,
             done: false,
@@ -147,12 +152,11 @@ impl GeminiDecoder {
         }
 
         if let Some(usage) = value.get("usageMetadata") {
-            if let Some(t) = usage.get("promptTokenCount").and_then(Value::as_u64) {
-                self.input_tokens = t as u32;
-            }
-            if let Some(t) = usage.get("candidatesTokenCount").and_then(Value::as_u64) {
-                self.output_tokens = t as u32;
-            }
+            take(usage, "/promptTokenCount", &mut self.input_tokens);
+            take(usage, "/candidatesTokenCount", &mut self.output_tokens);
+            let d = &mut self.details;
+            take(usage, "/cachedContentTokenCount", &mut d.cached_tokens);
+            take(usage, "/thoughtsTokenCount", &mut d.reasoning_tokens);
         }
 
         // finishReason on the candidate ends the turn.
@@ -169,7 +173,9 @@ impl GeminiDecoder {
             if self.input_tokens > 0 || self.output_tokens > 0 {
                 out.push(BackendEvent::Usage {
                     input_tokens: self.input_tokens,
-                    output_tokens: self.output_tokens,
+                    // Its own count leaves out the reasoning.
+                    output_tokens: self.output_tokens + self.details.reasoning_tokens,
+                    details: self.details,
                 });
             }
             out.push(BackendEvent::RawPayload(self.raw_payload()));

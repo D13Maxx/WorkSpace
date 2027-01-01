@@ -1183,6 +1183,24 @@ pub struct BoardEntryDto {
     pub author: String,
 }
 
+/// What a chat has used and cost, by worker, task and model.
+#[tauri::command]
+pub fn chat_usage(
+    state: State<'_, AppState>,
+    conversation: String,
+) -> CmdResult<Vec<ws_store::UsageLine>> {
+    let id = conv_id(&conversation)?;
+    let store = state.store.lock().map_err(|_| "store unavailable")?;
+    store.chat_usage(id).map_err(err)
+}
+
+/// What everything has used and cost since `since` (unix seconds), by chat and model.
+#[tauri::command]
+pub fn usage_since(state: State<'_, AppState>, since: i64) -> CmdResult<Vec<ws_store::UsageLine>> {
+    let store = state.store.lock().map_err(|_| "store unavailable")?;
+    store.usage_since(since).map_err(err)
+}
+
 /// The shared board of the chat's latest team run, by key.
 #[tauri::command]
 pub fn team_board(

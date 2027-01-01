@@ -157,6 +157,19 @@ impl BackendError {
     }
 }
 
+/// What makes up a reply's tokens, and what it cost, as far as its provider says.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageDetails {
+    /// Input read from the provider's cache, at a lower price.
+    pub cached_tokens: u32,
+    /// Input stored in the cache, which some providers charge extra for.
+    pub cache_write_tokens: u32,
+    /// Output spent on reasoning.
+    pub reasoning_tokens: u32,
+    /// US dollars charged. Only ever what the provider said, never worked out.
+    pub cost: Option<f64>,
+}
+
 /// One event in a reply stream.
 ///
 /// Ordering matters: `OpaqueBlock` is emitted once a provider-native block is
@@ -190,8 +203,11 @@ pub enum BackendEvent {
         args_delta: String,
     },
     Usage {
+        /// The whole prompt, whatever part of it came from a cache.
         input_tokens: u32,
+        /// Everything the model wrote, its reasoning included.
         output_tokens: u32,
+        details: UsageDetails,
     },
     /// The provider's own reassembled response content, emitted once just
     /// before `Done`.

@@ -46,10 +46,8 @@ pub enum TurnEvent {
         text: String,
     },
 
-    Usage {
-        input_tokens: u32,
-        output_tokens: u32,
-    },
+    /// A reply's tokens and cost, the chat's or a worker's, were saved.
+    Usage,
 
     /// The model asked to run a tool.
     ToolCall {

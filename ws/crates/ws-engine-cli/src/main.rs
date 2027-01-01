@@ -369,6 +369,7 @@ async fn run_turn(
             BackendEvent::Usage {
                 output_tokens,
                 input_tokens,
+                ..
             } => {
                 let total = started.elapsed();
                 let prefill = prefill_done.unwrap_or(total);
