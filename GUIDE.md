@@ -76,7 +76,9 @@ carries on with the saved plan.
 tool calls for each message (a helper gets 50), so one that is stuck cannot run
 up costs. It is told when 10 are left, and again at 3, to finish what it is on
 and leave the code working. If it still runs out, the chat shows **Continue**,
-which gives it 80 more from where it stopped.
+which gives it 80 more from where it stopped. A helper that runs out writes one
+last report, saying what is done and what is left, and the lead can give the
+rest to it or to another.
 
 If Workspace closes or crashes mid-run, or the lead runs out of rounds, the run
 is kept: the team chat, what each role had done up to its last finished step,
@@ -444,6 +446,9 @@ a bit like LTspice or Multisim but for software:
   In a git project the team works in its own copy, so choose **Merge** on a
   worker's card when it is done: until then the code is not in your folder, and
   the Workshop does not show the build as finished.
+  The system is written for the real databases, queues and outside services you
+  drew or named in **Stack wanted**, even when one is not installed here; the
+  README then says what could not be tried. Stand-ins are for tests only.
 
 **After a build: build only what changed.** When the agent finishes, it marks the
 blueprint as built. From then on, parts you add or change carry a **new** or

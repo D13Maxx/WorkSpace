@@ -76,15 +76,22 @@ const ROUNDS_LEFT_NOTED: [usize; 2] = [10, 3];
 /// Tell an agent whose rounds run out, at the end of its latest tool result,
 /// so it stops at a good place instead of in the middle of an edit.
 fn note_rounds_left(results: &mut [Part], left: usize, then: &str) {
-    if !ROUNDS_LEFT_NOTED.contains(&left) {
-        return;
+    if ROUNDS_LEFT_NOTED.contains(&left) {
+        add_note(
+            results,
+            &format!(
+                "{left} rounds of tool calls are left, then {then}. Start nothing new. Finish the change you are on, check that the code still works, and stop any program you started. Then say what is done and what is left."
+            ),
+        );
     }
+}
+
+/// Add a note from Workspace to the end of the latest tool result.
+fn add_note(results: &mut [Part], note: &str) {
     if let Some(Part::ToolResult { content, .. }) = results.last_mut()
         && let Some(Part::Text { text }) = content.last_mut()
     {
-        text.push_str(&format!(
-            "\n\n[Workspace: {left} rounds of tool calls are left, then {then}. Start nothing new. Finish the change you are on, check that the code still works, and stop any program you started. Then say what is done and what is left.]"
-        ));
+        text.push_str(&format!("\n\n[Workspace: {note}]"));
     }
 }
 
@@ -93,8 +100,8 @@ fn note_rounds_left(results: &mut [Part], left: usize, then: &str) {
 // shortcut: truncates instead of paging, upgrade if agents need whole large files.
 const MAX_TOOL_OUTPUT_CHARS: usize = 60_000;
 
-/// Model-then-tools rounds for one helper agent. Helpers read and write many
-/// files (a batch of a codebase), so they get more than a user turn.
+/// Model-then-tools rounds for one helper agent, for each task. One more reply
+/// follows the last of them, for its report.
 const MAX_AGENT_ROUNDS: usize = 50;
 
 /// Helpers dispatched in one reply run side by side, at most this many at a
@@ -1192,8 +1199,16 @@ impl Orchestrator {
         true
     }
 
-    /// Keep what role copy `copy` has done so far, for a resume.
+    /// Keep what role copy `copy` has done so far, for its next task and for a
+    /// resume. Signed reasoning is left out: that task may run on another model.
     fn keep_memory(&self, conv: ConvId, copy: &str, messages: &[RenderedMessage]) {
+        if let Ok(mut m) = self.memories.lock() {
+            let mut kept = messages.to_vec();
+            for m in &mut kept {
+                m.parts.retain(|p| !matches!(p, Part::Opaque(_)));
+            }
+            m.insert((conv, copy.to_owned()), kept);
+        }
         let json = memory_to_json(messages);
         if let Err(e) = self.with_store(|s| Ok(s.save_team_memory(conv, copy, &json)?)) {
             tracing::warn!(error = %e, copy, "could not keep a role's memory");
@@ -2069,7 +2084,7 @@ impl Orchestrator {
                 .memories
                 .lock()
                 .ok()
-                .and_then(|mut m| m.remove(&(conv, agent.to_owned())))
+                .and_then(|m| m.get(&(conv, agent.to_owned())).cloned())
                 .unwrap_or_default(),
             None => Vec::new(),
         };
@@ -2079,8 +2094,10 @@ impl Orchestrator {
             parts: vec![Part::text(prompt)],
         });
         let mut reconnects = 0;
+        // A reply that fails costs no round: its retries are limited already.
+        let mut left = MAX_AGENT_ROUNDS;
 
-        for left in (0..MAX_AGENT_ROUNDS).rev() {
+        loop {
             if cancel.is_cancelled() {
                 return ToolOutput::error("cancelled by the user");
             }
@@ -2279,6 +2296,15 @@ impl Orchestrator {
                 )
                 .await;
             }
+            let finished = left == 0 || stop != StopReason::ToolUse || calls.is_empty();
+            if finished {
+                // None of these will run, and a call without its result is a
+                // request the provider rejects on the role's next task.
+                calls.clear();
+                if text.trim().is_empty() {
+                    text = format!("{agent} finished without a report");
+                }
+            }
             let mut parts: Vec<Part> = opaque.into_iter().map(Part::Opaque).collect();
             if !text.is_empty() {
                 parts.push(Part::text(text.clone()));
@@ -2293,22 +2319,20 @@ impl Orchestrator {
                 role: Role::Assistant,
                 parts,
             });
-            if stop != StopReason::ToolUse || calls.is_empty() {
-                let report = if text.trim().is_empty() {
-                    format!("{agent} finished without a report")
-                } else {
-                    text
-                };
-                // Kept only after a clean finish, which leaves no call without its
-                // result. Signed reasoning is dropped: the next task may run on another model.
+            if finished {
+                let mut report = text;
                 if role.is_some() {
-                    for m in &mut messages {
-                        m.parts.retain(|p| !matches!(p, Part::Opaque(_)));
-                    }
                     self.keep_memory(conv, agent, &messages);
-                    if let Ok(mut m) = self.memories.lock() {
-                        m.insert((conv, agent.to_owned()), messages);
-                    }
+                }
+                if left == 0 {
+                    let again = if role.is_some() {
+                        "It remembers its work: give the same copy what is left."
+                    } else {
+                        "Give what is left to a new one."
+                    };
+                    report.push_str(&format!(
+                        "\n\n({agent} was stopped after {MAX_AGENT_ROUNDS} rounds of tool calls, so its task may be unfinished. {again})"
+                    ));
                 }
                 // The coordinator should know another model finished the work.
                 return ToolOutput::ok(if target == first {
@@ -2378,11 +2402,14 @@ impl Orchestrator {
                     is_error: out.is_error,
                 });
             }
-            note_rounds_left(
-                &mut results,
-                left,
-                "you are stopped and your report is lost",
-            );
+            left -= 1;
+            note_rounds_left(&mut results, left, "you are stopped");
+            if left == 0 {
+                add_note(
+                    &mut results,
+                    "Your rounds of tool calls are used up, and any further call is ignored. Reply now with your final report: what is done, what you checked, and exactly what is left.",
+                );
+            }
             messages.push(RenderedMessage {
                 source_id: MsgId::new(),
                 role: Role::Tool,
@@ -2393,9 +2420,6 @@ impl Orchestrator {
                 self.keep_memory(conv, agent, &messages);
             }
         }
-        ToolOutput::error(format!(
-            "{agent} stopped after {MAX_AGENT_ROUNDS} rounds of tool calls"
-        ))
     }
 
     fn record_edit(

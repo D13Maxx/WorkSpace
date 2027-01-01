@@ -765,9 +765,9 @@ async fn a_worker_whose_backend_fails_reports_the_failure_and_the_coordinator_ca
 #[tokio::test]
 async fn a_worker_that_never_stops_calling_tools_is_stopped_at_the_round_limit() {
     let mut replies = vec![dispatch("d1", "worker")];
-    // Exactly the limit: every round calls a tool, so the worker never gets to end.
+    // One past the limit: it calls a tool even when asked only for its report.
     replies
-        .extend((0..50).map(|i| Scripted::calls(&format!("r{i}"), "read_file", r#"{"path":"a"}"#)));
+        .extend((0..51).map(|i| Scripted::calls(&format!("r{i}"), "read_file", r#"{"path":"a"}"#)));
     replies.push(Scripted::Text(vec!["ok".to_owned()]));
     let h = harness_with(replies, worker_agents());
     let conv = h.conversation();
@@ -778,10 +778,78 @@ async fn a_worker_that_never_stops_calling_tools_is_stopped_at_the_round_limit()
         50,
         "50 rounds, then stop"
     );
-    assert!(heard(requests.last().unwrap(), "stopped after 50 rounds"));
+    assert!(heard(
+        requests.last().unwrap(),
+        "stopped after 50 rounds of tool calls"
+    ));
     // requests[0] is the coordinator's.
     assert!(!heard(&requests[40], "rounds of tool calls are left"));
     assert!(heard(&requests[41], "10 rounds of tool calls are left"));
+    assert!(!heard(
+        &requests[50],
+        "Your rounds of tool calls are used up"
+    ));
+    assert!(heard(
+        &requests[51],
+        "Your rounds of tool calls are used up"
+    ));
+}
+
+/// A team whose implementer uses all its rounds on its first task, answers the
+/// request for its report with `last`, and is then given a second task. What
+/// the lead and the implementer were sent.
+async fn implementer_out_of_rounds(
+    last: Scripted,
+) -> (
+    Vec<ws_context::BackendRequest>,
+    Vec<ws_context::BackendRequest>,
+) {
+    let h = harness_full(Vec::new(), worker_agents(), vec![std::time::Duration::ZERO]);
+    h.orch
+        .set_worker_model(Some(ModelRef::new("fake", "fake-2")));
+    let lead = |s| h.backend.script_for("fake-1", s);
+    let worker = |s| h.backend.script_for("fake-2", s);
+    lead(dispatch("d1", "implementer"));
+    lead(Scripted::calls("w1", "wait_for_team", "{}"));
+    lead(dispatch("d2", "implementer"));
+    lead(Scripted::calls("w2", "wait_for_team", "{}"));
+    lead(Scripted::Text(vec!["done".to_owned()]));
+    // A rate limit on the way is waited out, and costs it no round.
+    worker(rate_limit());
+    for i in 0..50 {
+        worker(Scripted::calls(&format!("r{i}"), "read_file", "{}"));
+    }
+    worker(last);
+    worker(Scripted::Text(vec!["finished the parser".to_owned()]));
+    let conv = h.conversation();
+    run_team(&h, conv).await;
+    assert_eq!(h.tools.calls.lock().unwrap().len(), 50);
+    (to_model(&h, "fake-1"), to_model(&h, "fake-2"))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_out_of_rounds_still_reports_and_remembers() {
+    let report = Scripted::Text(vec!["the parser lacks strings".to_owned()]);
+    let (lead, worker) = implementer_out_of_rounds(report).await;
+    assert!(heard(&lead[2], "reported:"), "not a failure");
+    assert!(heard(&lead[2], "the parser lacks strings"));
+    assert!(heard(&lead[2], "may be unfinished"));
+    assert!(heard(worker.last().unwrap(), "the parser lacks strings"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_whose_last_report_fails_still_remembers_its_work() {
+    let broken = Scripted::RefusesToStart {
+        error: ws_context::BackendError::Http {
+            backend: "fake".into(),
+            status: 400,
+            message: "bad request".to_owned(),
+        },
+    };
+    let (lead, worker) = implementer_out_of_rounds(broken).await;
+    assert!(heard(&lead[2], "failed:"));
+    // Its first task, 50 calls with their results, and the new task.
+    assert_eq!(worker.last().unwrap().view.messages.len(), 102);
 }
 
 #[tokio::test]
