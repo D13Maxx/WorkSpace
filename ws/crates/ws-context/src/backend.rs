@@ -121,6 +121,10 @@ pub enum BackendError {
     #[error("{backend} sent a response this build could not parse: {message}")]
     Protocol { backend: BackendId, message: String },
 
+    /// The connection is open, but the model has said nothing for too long.
+    #[error("{backend} sent nothing for {minutes} minutes")]
+    Silent { backend: BackendId, minutes: u64 },
+
     #[error("{0}")]
     Engine(String),
 }
@@ -135,7 +139,7 @@ impl BackendError {
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::Transport { .. } => true,
+            Self::Transport { .. } | Self::Silent { .. } => true,
             Self::Http { status, .. } => *status == 429 || *status >= 500,
             Self::MissingApiKey { .. } | Self::Protocol { .. } | Self::Engine(_) => false,
         }
@@ -143,19 +147,13 @@ impl BackendError {
 
     /// Worth waiting out and trying again later, after the provider's own
     /// quick retries gave up: the connection dropped (as when a laptop
-    /// sleeps), or the provider is rate limiting (a cheap model's tokens per
-    /// minute run out with a few workers at once; seen in a live run).
+    /// sleeps), the provider is rate limiting (a cheap model's tokens per
+    /// minute run out with a few workers at once) or having an outage (a 503
+    /// ended a worker 20 minutes in; both seen in live runs), or the model
+    /// went silent.
     #[must_use]
     pub fn is_temporary(&self) -> bool {
-        matches!(
-            self,
-            Self::Transport { .. } | Self::Http { status: 429, .. }
-        )
-    }
-
-    #[must_use]
-    pub fn is_rate_limit(&self) -> bool {
-        matches!(self, Self::Http { status: 429, .. })
+        self.is_retryable()
     }
 }
 
@@ -267,6 +265,14 @@ pub trait ChatBackend: Send + Sync + std::fmt::Debug {
     /// backend that does not gets tool history flattened to text instead.
     fn supports_tools(&self) -> bool {
         false
+    }
+
+    /// How long a reply may go without a word before it is given up on; none
+    /// for a model on this computer or network, which can be reading a long
+    /// prompt, or be busy with another worker's, for as long as it takes.
+    /// Long, since some models think for minutes without showing it.
+    fn quiet_limit(&self) -> Option<std::time::Duration> {
+        Some(std::time::Duration::from_secs(10 * 60))
     }
 
     /// Begin generating. Cancelling drops the stream; whatever text has

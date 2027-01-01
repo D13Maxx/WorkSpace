@@ -5,9 +5,12 @@ interface Props {
   onSend: (text: string, coordinate: boolean) => void;
   onStop: () => void;
   busy: boolean;
+  /** The team's picked models that can no longer be used. */
+  badPicks: string[];
+  onFixPicks: () => void;
 }
 
-export function Composer({ onSend, onStop, busy }: Props) {
+export function Composer({ onSend, onStop, busy, badPicks, onFixPicks }: Props) {
   const [text, setText] = useState("");
   const [coordinate, setCoordinate] = useState(false);
 
@@ -38,33 +41,41 @@ export function Composer({ onSend, onStop, busy }: Props) {
       : "Message";
 
   return (
-    <div className="composer">
-      <textarea
-        value={text}
-        onChange={(e) => setText(e.target.value)}
-        onKeyDown={onKeyDown}
-        placeholder={placeholder}
-        rows={3}
-        aria-label="Message"
-      />
-      <div className="composer-actions">
-        <label
-          className="coordinate-toggle"
-          title="The model plans the task in .ws/plan.md, sends workers to do the parts side by side, checks their work and keeps the plan up to date"
-        >
-          <input type="checkbox" checked={coordinate} onChange={(e) => setCoordinate(e.target.checked)} />
-          Coordinate
-        </label>
-        {busy ? (
-          <button className="stop" onClick={onStop}>
-            Stop
-          </button>
-        ) : (
-          <button className="primary" onClick={send} disabled={!canSend}>
-            Send
-          </button>
-        )}
+    <>
+      {coordinate && badPicks.length > 0 && (
+        <div className="warn-block composer-warning" role="status">
+          Workers on these models will fail, as their provider no longer offers them: {badPicks.join(", ")}.{" "}
+          <button onClick={onFixPicks}>Pick others</button>
+        </div>
+      )}
+      <div className="composer">
+        <textarea
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={onKeyDown}
+          placeholder={placeholder}
+          rows={3}
+          aria-label="Message"
+        />
+        <div className="composer-actions">
+          <label
+            className="coordinate-toggle"
+            title="The model plans the task in .ws/plan.md, sends workers to do the parts side by side, checks their work and keeps the plan up to date"
+          >
+            <input type="checkbox" checked={coordinate} onChange={(e) => setCoordinate(e.target.checked)} />
+            Coordinate
+          </label>
+          {busy ? (
+            <button className="stop" onClick={onStop}>
+              Stop
+            </button>
+          ) : (
+            <button className="primary" onClick={send} disabled={!canSend}>
+              Send
+            </button>
+          )}
+        </div>
       </div>
-    </div>
+    </>
   );
 }

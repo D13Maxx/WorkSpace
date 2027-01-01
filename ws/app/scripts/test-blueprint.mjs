@@ -1,6 +1,7 @@
 // Checks the blueprint simulator: `node scripts/test-blueprint.mjs`.
 import assert from "node:assert/strict";
-import { blueprintText, buildPrompt, byCategory, calibrate, emptyBlueprint, forSave, matches, mostUsed, normaliseSandbox, parseBlueprint, parseLibrary, readableId, simulate, upsert, withLibrary } from "../src/blueprint/model.ts";
+import { buildPrompt } from "../src/blueprint/handoff.ts";
+import { blueprintText, byCategory, calibrate, emptyBlueprint, forSave, matches, mostUsed, normaliseSandbox, parseBlueprint, parseLibrary, readableId, simulate, upsert, withLibrary } from "../src/blueprint/model.ts";
 
 const part = (id, type, set = {}) => ({ id, type, label: id, x: 0, y: 0, notes: "", set });
 const wire = (from, to, kind, calls = 1) => ({ id: `${from}-${to}`, from, to, kind, calls, notes: "" });
@@ -245,6 +246,11 @@ assert.equal(fix(pay(), 1, "Retry 2 times").wires[1].retries, 2);
 assert.equal(fix(sessions(3, true), 1, "Keep it in db").parts[1].memory, undefined);
 assert.equal(fix(broken, 1, "Use SQL query").wires[3].kind, "sql");
 assert.equal(fix(typo, 1, "Remove wire").wires.length, 0);
+assert.equal(fix(shopC({ op: "createOrder", sends: "items" }), 1, "Send customerId too").wires[0].sends, "items, customerId");
+// Exactly full keeps up: a warning, not an error.
+sim = simulate({ ...jobs(1), parts: jobs(1).parts.map((p) => (p.id === "users" ? { ...p, set: { source: 20 } } : p)) });
+assert.deepEqual(sim.findings.filter((f) => f.level === "error"), []);
+assert.ok(has(sim, "scale", "worker runs at 100% of its limit"));
 assert.equal(fix({ ...shop, wires: [...shop.wires, wire("api", "api", "http")] }, 1, "Remove wire").wires.length, 2);
 // More copies are not the answer for data, memory, or what someone else runs.
 const copies = (bp, scale = 1) => simulate(bp, scale).findings.filter((f) => f.fix?.label.includes("copies")).flatMap((f) => f.parts);

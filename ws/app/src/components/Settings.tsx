@@ -15,6 +15,7 @@ import { LocalModelSection } from "./LocalModel";
 import { Languages } from "./Languages";
 import { McpSection, SkillsSection } from "./Addons";
 import { setVimEnabled, vimEnabled } from "../vim";
+import { goneFromTeam, modelKey } from "../models";
 import { I, Icon } from "./icons";
 
 interface Props {
@@ -365,6 +366,8 @@ function TeamSection({ models }: { models: ModelOption[] }) {
       .catch(failed);
   }, []);
 
+  const bad = goneFromTeam(models, worker, shared, roles);
+
   const setRole = (role: string, change: Partial<RoleModel>) =>
     setRoles((rs) => rs.map((r) => (r.role === role ? { ...r, ...change } : r)));
 
@@ -378,6 +381,16 @@ function TeamSection({ models }: { models: ModelOption[] }) {
         with its fallbacks in order. Models that cannot use tools are skipped. An agent file&apos;s
         own <code>model:</code> still comes first.
       </p>
+      {bad.length > 0 && (
+        <div className="warn-block" role="status">
+          These can no longer be used, so workers on them fail. Pick others below:
+          <ul>
+            {bad.map((b) => (
+              <li key={b}>{b}</li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       <div className="team-card team-lead">
         <div className="team-head">
@@ -447,8 +460,6 @@ function TeamSection({ models }: { models: ModelOption[] }) {
     </section>
   );
 }
-
-const modelKey = (m: ModelChoice) => `${m.backend}/${m.model_id}`;
 
 /** A model picker; `none` names what an empty choice means. */
 function ModelPick({
@@ -552,7 +563,7 @@ function FallbackList({
  * Models under their provider, by name, as the chat's picker shows them: with
  * hundreds from OpenRouter, typing a name in the open list jumps to it.
  */
-function ModelGroups({ models, suffix }: { models: ModelOption[]; suffix?: (m: ModelOption) => string }) {
+export function ModelGroups({ models, suffix }: { models: ModelOption[]; suffix?: (m: ModelOption) => string }) {
   const groups = new Map<string, ModelOption[]>();
   for (const m of models) groups.set(m.backend, [...(groups.get(m.backend) ?? []), m]);
   return (

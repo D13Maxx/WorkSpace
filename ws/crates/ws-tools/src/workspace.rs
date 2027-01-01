@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt as _};
 use ws_context::ToolSpec;
 use ws_core::{ToolHost, ToolOutput};
 
@@ -71,6 +72,10 @@ fn find_symbol(index: &crate::index::Index, root: &str, name: &str) -> Result<St
 
 /// A command still running after this is stopped.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Once a command has ended, how long the rest of its output may take. It is
+/// all there at once, unless a program it left running holds the output open.
+const LAST_OUTPUT: Duration = Duration::from_millis(500);
 
 /// What a chooser returns: the folder picked, or `None` if declined.
 pub type Choice = std::pin::Pin<Box<dyn Future<Output = Option<PathBuf>> + Send>>;
@@ -358,28 +363,69 @@ async fn run_command(
         let dir = dir.to_string_lossy().replace('\\', "/");
         cmd.env("CLAUDE_PLUGIN_ROOT", &dir).env("PLUGIN_ROOT", &dir);
     }
-    match tokio::time::timeout(COMMAND_TIMEOUT, cmd.output()).await {
-        Err(_) => ToolOutput::error(format!(
-            "stopped after {} seconds",
-            COMMAND_TIMEOUT.as_secs()
-        )),
-        Ok(Err(e)) => ToolOutput::error(format!("could not run it: {e}")),
-        Ok(Ok(out)) => {
-            let text = format!(
-                "exit code {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
-                out.status
-                    .code()
-                    .map_or_else(|| "none".to_owned(), |c| c.to_string()),
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            if out.status.success() {
+    run_to_end(cmd, COMMAND_TIMEOUT).await
+}
+
+/// Run `cmd` until it ends or `limit` passes, and give what it printed. A
+/// program it started in the background (a server) goes on running, and is not
+/// waited for, though it may keep the output open as long as it lives.
+async fn run_to_end(mut cmd: tokio::process::Command, limit: Duration) -> ToolOutput {
+    let piped = std::process::Stdio::piped;
+    let mut child = match cmd.stdout(piped()).stderr(piped()).spawn() {
+        Ok(child) => child,
+        Err(e) => return ToolOutput::error(format!("could not run it: {e}")),
+    };
+    let (stdout, read_out) = collect(child.stdout.take());
+    let (stderr, read_err) = collect(child.stderr.take());
+    let ended = tokio::time::timeout(limit, child.wait()).await;
+    let _ = tokio::time::timeout(LAST_OUTPUT, async { tokio::join!(read_out, read_err) }).await;
+    let printed = |b: &Mutex<Vec<u8>>| {
+        b.lock()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default()
+    };
+    let said = format!(
+        "--- stdout ---\n{}\n--- stderr ---\n{}",
+        printed(&stdout),
+        printed(&stderr)
+    );
+    match ended {
+        Err(_) => ToolOutput::error(format!("stopped after {} seconds\n{said}", limit.as_secs())),
+        Ok(Err(e)) => ToolOutput::error(format!("could not run it: {e}\n{said}")),
+        Ok(Ok(status)) => {
+            let code = status
+                .code()
+                .map_or_else(|| "none".to_owned(), |c| c.to_string());
+            let text = format!("exit code {code}\n{said}");
+            if status.success() {
                 ToolOutput::ok(text)
             } else {
                 ToolOutput::error(text)
             }
         }
     }
+}
+
+/// Gather what comes out of `pipe` for as long as the buffer is held. After
+/// that it is still read, and dropped: a server left running would fail on a
+/// closed or a full pipe.
+fn collect(
+    pipe: Option<impl AsyncRead + Unpin + Send + 'static>,
+) -> (Arc<Mutex<Vec<u8>>>, tokio::task::JoinHandle<()>) {
+    let all = Arc::new(Mutex::new(Vec::new()));
+    let held = Arc::downgrade(&all);
+    let reading = tokio::spawn(async move {
+        let Some(mut pipe) = pipe else { return };
+        let mut chunk = vec![0; 8192];
+        while let Ok(n @ 1..) = pipe.read(&mut chunk).await {
+            if let Some(all) = held.upgrade()
+                && let Ok(mut all) = all.lock()
+            {
+                all.extend_from_slice(&chunk[..n]);
+            }
+        }
+    });
+    (all, reading)
 }
 
 /// One line that contains the search text.
@@ -577,7 +623,7 @@ impl ToolHost for Workspace {
             spec(
                 "run_command",
                 if self.bash.is_some() {
-                    "Run a bash command (Git Bash) in the open project's folder and return its output. Use it to compile, run and test. No input can be typed into it."
+                    "Run a bash command (Git Bash) in the open project's folder and return its output. Use it to compile, run and test. No input can be typed into it. A program started with & goes on running after the command returns: stop it when you are done with it."
                 } else if cfg!(windows) {
                     "Run a shell command in the open project's folder (cmd.exe) and return its output. Use it to compile, run and test. No input can be typed into it."
                 } else {
@@ -985,6 +1031,52 @@ mod tests {
         assert!(!ws.changes_files("read_file") && !ws.changes_files("run_command"));
         let r = ws.call("run_command", json!({"command": "echo hi"})).await;
         assert!(r.text.contains("hi"), "{}", r.text);
+    }
+
+    #[tokio::test]
+    async fn a_command_returns_when_it_ends_though_its_server_goes_on() {
+        let command = if cfg!(windows) {
+            "start /b ping -n 6 127.0.0.1 & echo started"
+        } else {
+            "sleep 5 & echo started"
+        };
+        let start = std::time::Instant::now();
+        let r = run_to_end(shell(command), Duration::from_secs(60)).await;
+        assert!(!r.is_error && r.text.contains("started"), "{}", r.text);
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(3), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn all_of_a_long_output_is_kept() {
+        let command = if cfg!(windows) {
+            "for /L %i in (1,1,20000) do @echo line %i"
+        } else {
+            "i=1; while [ $i -le 20000 ]; do echo line $i; i=$((i+1)); done"
+        };
+        let r = run_to_end(shell(command), Duration::from_secs(60)).await;
+        assert_eq!(r.text.matches("line ").count(), 20000);
+    }
+
+    #[tokio::test]
+    async fn a_command_out_of_time_still_shows_what_it_printed() {
+        let command = if cfg!(windows) {
+            "echo working & ping -n 6 127.0.0.1 >nul"
+        } else {
+            "echo working; sleep 5"
+        };
+        let mut cmd = shell(command);
+        cmd.kill_on_drop(true);
+        let r = run_to_end(cmd, Duration::from_secs(1)).await;
+        assert!(r.is_error && r.text.starts_with("stopped after 1 seconds"));
+        assert!(r.text.contains("working"), "{}", r.text);
+        // A failure says so, with its code.
+        let r = run_to_end(shell("exit 3"), Duration::from_secs(9)).await;
+        assert!(
+            r.is_error && r.text.starts_with("exit code 3"),
+            "{}",
+            r.text
+        );
     }
 
     /// A chooser that answers with `answer` and records each reason it was given.

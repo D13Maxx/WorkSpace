@@ -109,6 +109,12 @@ pub enum TurnEvent {
         wait_secs: u64,
     },
 
+    /// The turn used up its rounds of tool calls. All it did is kept, and
+    /// another message lets it go on.
+    Paused {
+        rounds: usize,
+    },
+
     /// Generation stopped early. The partial text is still persisted under
     /// `message`, so nothing the user saw is lost.
     Failed {

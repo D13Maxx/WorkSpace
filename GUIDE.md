@@ -30,6 +30,15 @@ get the context window it reports (OpenRouter and Groq both report one), and a r
 up to a quarter of that window and 32k tokens (gateways charge credit up front
 for the largest reply allowed). A profile you edit yourself wins.
 
+The picker shows only models that can chat. Models for batch jobs, embeddings,
+pictures or speech are left out, and for OpenRouter so are models your account's
+privacy settings or guardrails refuse. A model its provider is retiring shows
+the date it ends. The list is asked for again every hour, when you open Settings,
+and when you come back to a window left for a while; a provider that is down
+keeps its last list. If a model picked for the team is no longer on its
+provider's list, **Settings → Team mode** says so, and so does the message box
+when **Coordinate** is ticked.
+
 Model ids are never hardcoded. Anything the provider does not report a context
 window for is marked *unprofiled* and uses conservative defaults until you set
 real values.
@@ -45,9 +54,15 @@ chat shows them with **Merge into my files** and **Discard**. Your files
 change only when you merge. With Coordinate on, sending an empty message
 carries on with the saved plan.
 
-If Workspace closes or crashes mid-run, the run is kept: the team chat, what
-each role had done up to its last finished step, and the team's copy with its
-changes. Open that chat and choose **Resume** to have the lead check where
+**Long jobs pause; they do not fail.** The model you chat with gets 80 rounds of
+tool calls for each message (a helper gets 50), so one that is stuck cannot run
+up costs. It is told when 10 are left, and again at 3, to finish what it is on
+and leave the code working. If it still runs out, the chat shows **Continue**,
+which gives it 80 more from where it stopped.
+
+If Workspace closes or crashes mid-run, or the lead runs out of rounds, the run
+is kept: the team chat, what each role had done up to its last finished step,
+and the team's copy with its changes. Open that chat and choose **Resume** to have the lead check where
 things stand and carry on, with each role picking up its own work, or **End
 it** to save what the team did on its branch, to merge or discard from the
 workers' cards as usual. A step in progress at the close is not saved: a
@@ -89,8 +104,11 @@ command that was running, or a reply half written, is done again.
   credit). Each role (explorer, implementer, tester, debugger, reviewer,
   docs-writer) can have its own model, such as a strong one for the reviewer
   and a cheap one for the explorer, and its own fallbacks; a role without
-  them uses the worker model and the shared list. A provider's rate limit is
-  waited out rather than failing the worker.
+  them uses the worker model and the shared list. A provider's rate limit
+  or outage, or a model that sends nothing for ten minutes, moves the worker
+  to its next fallback; with none left it waits and tries again, for about two
+  minutes, before it fails. A model on your own computer or network may take
+  as long as it needs.
 - **Fewer approval prompts.** **Settings → Approval rules** lets agents edit
   files inside the project, and run commands you list (`cargo test` also covers
   `cargo test -p core`), without asking. Everything else still asks, and a
@@ -294,6 +312,14 @@ that window forward. Closing the main window closes Workspace with its
 blueprint windows, after asking if any has unsaved changes. The canvas is
 a bit like LTspice or Multisim but for software:
 
+- **Draw from a description:** an empty canvas starts with a box to say what the
+  system should do, and **Draw it** has a model choose the parts, wire them and
+  lay them out. It costs one question to the model. Pick the model beside the
+  button: it starts as the one last picked in a chat, and a choice made here is
+  remembered for drawing only. Mistakes it can put right, such as a connector a part does not
+  take, are fixed and listed; press **Run** to check the rest. **Describe**, at
+  the top, adds to a drawing: the new parts go underneath, joined to the ones
+  they need. Ctrl+Z takes a drawing back.
 - **Moving around:** the mouse wheel or two fingers on a touchpad scroll the
   canvas (Shift+wheel sideways), as do the arrow keys and dragging empty
   space. Ctrl+wheel or a pinch zooms; so do the + and − buttons.
@@ -389,11 +415,29 @@ a bit like LTspice or Multisim but for software:
   never suggested for a service someone else runs. With steady traffic the load
   slider runs it at 0.1× to 50×, and **Simulate this part failing**, in a part's
   details, takes that part down for the whole run.
-- **Build with agent** (enabled once the drawing has no errors; a bad spike does
-  not stop it) saves, then opens a
+- **Build with agent** (if Run finds errors in the drawing, it lists them and
+  asks whether to build anyway; Cancel shows them in Run) saves, then opens a
   new chat in the main window (with the model you last picked in a chat, as
   new chats and Build with AI use too) that asks the agent to write the whole system into the
-  blueprint's folder in one go, with a README, local run config and tests.
+  blueprint's folder in one go, with a README, local run config and tests. It
+  always runs with an [agent team](#agent-teams), as if **Coordinate**
+  were ticked: that model leads, and the workers use the models in **Settings
+  → Team mode**. If one of those is no longer offered, it asks before starting.
+  In a git project the team works in its own copy, so choose **Merge** on a
+  worker's card when it is done: until then the code is not in your folder, and
+  the Workshop does not show the build as finished.
+
+**After a build: build only what changed.** When the agent finishes, it marks the
+blueprint as built. From then on, parts you add or change carry a **new** or
+**changed** tag, and **Build changes** hands the agent only those, with how each
+was before, and tells it to leave the rest alone, your own edits to the code
+included. Hover over the button for the list. Moving parts and changing the
+simulation's numbers (load, speed, limits) do not count, as the code stays the
+same; the number of copies does. One agent
+makes the changes. **Rebuild all** has a team write everything again. A
+build that stops halfway is not marked, so its changes are still listed. A
+blueprint built before this was added needs one more **Build with agent** before
+it can tell changes apart.
 
 **The sandbox: run what was built.** Build with agent also writes a
 `sandbox` section into the blueprint: the command that starts every part

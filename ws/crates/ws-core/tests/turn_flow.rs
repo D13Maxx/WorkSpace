@@ -846,6 +846,64 @@ async fn a_refused_request_is_not_retried() {
     assert_eq!(h.backend.requests().len(), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_silent_reply_is_tried_again_and_a_slow_one_is_let_finish() {
+    let h = retrying(vec![
+        Scripted::SlowText {
+            // Each word comes in time, though the whole takes longer than the limit.
+            deltas: vec!["slow ".into(), "answer".into()],
+            delay: std::time::Duration::from_secs(9 * 60),
+        },
+        Scripted::Text(vec!["unused".into()]),
+    ]);
+    let conv = h.orch.create_conversation("test", model()).unwrap();
+    h.orch
+        .append_user_message(conv, vec![Part::text("hi")])
+        .unwrap();
+    let events = run(&h, conv, CancellationToken::new()).await;
+    assert!(matches!(events.last(), Some(TurnEvent::Completed { .. })));
+    assert_eq!(h.backend.requests().len(), 1, "slow is not silent");
+
+    let h = retrying(vec![
+        Scripted::SlowText {
+            deltas: vec!["never".into()],
+            delay: std::time::Duration::from_secs(11 * 60),
+        },
+        Scripted::Text(vec!["answer".into()]),
+    ]);
+    let conv = h.orch.create_conversation("test", model()).unwrap();
+    h.orch
+        .append_user_message(conv, vec![Part::text("hi")])
+        .unwrap();
+    let events = run(&h, conv, CancellationToken::new()).await;
+    assert!(events.iter().any(
+        |e| matches!(e, TurnEvent::Retrying { error, .. } if error.contains("sent nothing for 10 minutes"))
+    ));
+    assert!(matches!(events.last(), Some(TurnEvent::Completed { .. })));
+    assert_eq!(h.backend.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn a_request_refused_in_an_outage_is_waited_out_and_tried_again() {
+    let h = retrying(vec![
+        Scripted::RefusesToStart {
+            error: ws_context::BackendError::Http {
+                backend: BACKEND.into(),
+                status: 503,
+                message: "Service temporarily unavailable".into(),
+            },
+        },
+        Scripted::Text(vec!["answer".into()]),
+    ]);
+    let conv = h.orch.create_conversation("test", model()).unwrap();
+    h.orch
+        .append_user_message(conv, vec![Part::text("hi")])
+        .unwrap();
+    let events = run(&h, conv, CancellationToken::new()).await;
+    assert!(matches!(events.last(), Some(TurnEvent::Completed { .. })));
+    assert_eq!(h.backend.requests().len(), 2);
+}
+
 #[tokio::test]
 async fn a_rate_limited_request_is_waited_out_and_tried_again() {
     let h = retrying(vec![

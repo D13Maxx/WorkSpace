@@ -6,12 +6,13 @@
 
 use crate::state::AppState;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use tauri::State;
 use tauri::ipc::Channel;
 use ws_context::{
-    ContextView, ConvId, EventKind, HelperEntry, ModelCapabilities, ModelRef, MsgId, MsgStatus,
-    Part, Role, ThinkingMode,
+    BackendId, ContextView, ConvId, EventKind, HelperEntry, ModelCapabilities, ModelInfo, ModelRef,
+    MsgId, MsgStatus, Part, Role, ThinkingMode,
 };
 use ws_core::{Profile, TurnEvent};
 use ws_secrets::{Secret, SecretStore};
@@ -135,6 +136,8 @@ pub struct ModelOption {
     /// True while this model still has only guessed capabilities, so the UI
     /// can warn.
     pub unprofiled: bool,
+    /// On its provider's own list, so a pick missing from that list is gone.
+    pub listed: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -638,6 +641,75 @@ pub fn get_context_view(
 
 // ---- models and profiles ----------------------------------------------
 
+/// The models each provider offers now. One that gave no list this time (down,
+/// offline) keeps its last one from `last`; one whose key is gone does not.
+fn current_lists(
+    last: &mut HashMap<BackendId, Vec<ModelInfo>>,
+    fresh: Vec<(BackendId, Result<Vec<ModelInfo>, ws_context::BackendError>)>,
+) -> Vec<ModelInfo> {
+    let mut out = Vec::new();
+    for (backend, result) in fresh {
+        match result {
+            Ok(models) if !models.is_empty() => {
+                last.insert(backend.clone(), models);
+            }
+            Err(ws_context::BackendError::MissingApiKey { .. }) => {
+                last.remove(&backend);
+            }
+            // The local engine's empty list is the truth: nothing is loaded.
+            Ok(_) if backend.as_str() == crate::state::LOCAL => {
+                last.remove(&backend);
+            }
+            Ok(_) => tracing::debug!(%backend, "no models from this backend"),
+            Err(e) => tracing::debug!(%backend, error = %e, "no model list from this backend"),
+        }
+        out.extend(last.get(&backend).into_iter().flatten().cloned());
+    }
+    out
+}
+
+/// What the picker shows: what the providers offer, and the profiled models of
+/// any that gave no list, so an offline user still sees their own setup. A
+/// profiled model its provider no longer lists is left out: it can only fail.
+fn model_options(
+    listed: Vec<ModelInfo>,
+    profiled: Vec<(ModelRef, bool)>,
+    unprofiled: impl Fn(&ModelRef) -> bool,
+) -> Vec<ModelOption> {
+    let local = |m: &ModelRef| m.backend.as_str() == crate::state::LOCAL;
+    let answered: HashSet<BackendId> = listed.iter().map(|i| i.model.backend.clone()).collect();
+    let mut seen = HashSet::new();
+    let mut options: Vec<ModelOption> = Vec::new();
+    for info in listed {
+        if seen.insert(info.model.clone()) {
+            options.push(ModelOption {
+                backend: info.model.backend.to_string(),
+                display_name: info.display_name,
+                // "Unprofiled" means the numbers are conservative guesses the
+                // user should correct. The local engine's are measured from
+                // the file, so the warning would be false there.
+                unprofiled: !local(&info.model) && unprofiled(&info.model),
+                listed: !local(&info.model),
+                model_id: info.model.model_id,
+            });
+        }
+    }
+    for (model, user_edited) in profiled {
+        if (local(&model) || !answered.contains(&model.backend)) && seen.insert(model.clone()) {
+            options.push(ModelOption {
+                backend: model.backend.to_string(),
+                display_name: model.model_id.clone(),
+                model_id: model.model_id,
+                unprofiled: !user_edited,
+                listed: false,
+            });
+        }
+    }
+    // By name: what the picker shows, so a model can be found by typing it.
+    options.sort_by_cached_key(|o| (o.backend.clone(), o.display_name.to_lowercase()));
+    options
+}
+
 /// Model ids come from the providers, merged with anything already profiled.
 /// Never a hardcoded list.
 ///
@@ -646,74 +718,52 @@ pub fn get_context_view(
 #[tauri::command]
 pub async fn list_models(state: State<'_, AppState>) -> CmdResult<Vec<ModelOption>> {
     let profiles = state.profiles.clone();
-    let mut options: Vec<ModelOption> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-
-    // Profiled models are offered even when every provider is unreachable, so
-    // an offline user still sees their own configuration.
-    // Not from a provider with no key, though: those can only fail.
+    // Not from a provider with no key: those can only fail.
     let secrets = SecretStore::new();
-    let usable = |backend: &ws_context::BackendId| {
+    let usable = |backend: &BackendId| {
         backend.as_str() == crate::state::LOCAL
             || secrets.has_key(backend.as_str()).unwrap_or(false)
     };
-    if let Ok(guard) = state.store.lock() {
-        if let Ok(rows) = guard.list_model_profiles() {
-            for row in rows.into_iter().filter(|r| usable(&r.model.backend)) {
-                if seen.insert(row.model.clone()) {
-                    options.push(ModelOption {
-                        backend: row.model.backend.to_string(),
-                        display_name: row.model.model_id.clone(),
-                        model_id: row.model.model_id,
-                        unprofiled: !row.user_edited,
-                    });
-                }
+    let profiled = state
+        .store
+        .lock()
+        .ok()
+        .and_then(|s| s.list_model_profiles().ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| usable(&r.model.backend))
+        .map(|r| (r.model, r.user_edited))
+        .collect();
+
+    let fresh = state.orchestrator.list_all_models().await;
+    let listed = {
+        let mut last = state
+            .model_lists
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        current_lists(&mut last, fresh)
+    };
+    for info in &listed {
+        // A provider that reports its own limits pre-fills the profile, so the
+        // user is not asked to guess (Gemini does).
+        if let Some(caps) = &info.known_capabilities {
+            if profiles.is_unprofiled(&info.model) {
+                profiles.set(
+                    info.model.clone(),
+                    Profile {
+                        capabilities: caps.clone(),
+                        thinking: ThinkingMode::Off,
+                        // Still not user-edited: reported limits are better
+                        // than defaults, not confirmed.
+                        user_edited: false,
+                    },
+                );
             }
         }
     }
-
-    for (backend, result) in state.orchestrator.list_all_models().await {
-        match result {
-            Ok(models) => {
-                for info in models {
-                    // A provider that reports its own limits pre-fills the
-                    // profile, so the user is not asked to guess (Gemini does).
-                    if let Some(caps) = &info.known_capabilities {
-                        if profiles.is_unprofiled(&info.model) {
-                            profiles.set(
-                                info.model.clone(),
-                                Profile {
-                                    capabilities: caps.clone(),
-                                    thinking: ThinkingMode::Off,
-                                    // Still not user-edited: reported limits
-                                    // are better than defaults, not confirmed.
-                                    user_edited: false,
-                                },
-                            );
-                        }
-                    }
-                    if seen.insert(info.model.clone()) {
-                        // "Unprofiled" means the numbers are conservative
-                        // guesses the user should correct. The local engine's
-                        // are measured from the file, so the warning would be
-                        // false there.
-                        let local = info.model.backend.as_str() == crate::state::LOCAL;
-                        options.push(ModelOption {
-                            backend: info.model.backend.to_string(),
-                            model_id: info.model.model_id.clone(),
-                            display_name: info.display_name,
-                            unprofiled: !local && profiles.is_unprofiled(&info.model),
-                        });
-                    }
-                }
-            }
-            Err(e) => tracing::debug!(%backend, error = %e, "no model list from this backend"),
-        }
-    }
-
-    // By name: what the picker shows, so a model can be found by typing it.
-    options.sort_by_cached_key(|o| (o.backend.clone(), o.display_name.to_lowercase()));
-    Ok(options)
+    Ok(model_options(listed, profiled, |m| {
+        profiles.is_unprofiled(m)
+    }))
 }
 
 /// The backends the app knows about, for grouping the picker and for the
@@ -1252,6 +1302,7 @@ pub async fn ask_model(
     model_id: String,
     system: String,
     prompt: String,
+    max_tokens: Option<u32>,
 ) -> CmdResult<String> {
     let model = ModelRef::new(backend, model_id);
     state
@@ -1260,7 +1311,8 @@ pub async fn ask_model(
             &model,
             system,
             prompt,
-            2048,
+            // Enough for one part; a whole drawing asks for more.
+            max_tokens.unwrap_or(2048).min(16_384),
             &tokio_util::sync::CancellationToken::new(),
         )
         .await
@@ -1571,9 +1623,9 @@ mod tests {
     // Tests may unwrap and expect: a panic is the failure report.
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::{check_endpoint, coordinate_parts};
-    use std::collections::BTreeMap;
-    use ws_context::Part;
+    use super::{check_endpoint, coordinate_parts, current_lists, model_options};
+    use std::collections::{BTreeMap, HashMap};
+    use ws_context::{BackendId, ModelInfo, ModelRef, Part};
 
     #[test]
     fn a_coordinated_message_folds_the_instructions_and_plan_under_coordinate() {
@@ -1588,6 +1640,58 @@ mod tests {
         assert_eq!(
             coordinate_parts("add tests", None)[1],
             Part::text("add tests")
+        );
+    }
+
+    fn offered(backend: &str, ids: &[&str]) -> (BackendId, Vec<ModelInfo>) {
+        let backend = BackendId::new(backend);
+        let models = ids
+            .iter()
+            .map(|id| ModelInfo {
+                model: ModelRef::new(backend.clone(), *id),
+                display_name: format!("Name of {id}"),
+                known_capabilities: None,
+            })
+            .collect();
+        (backend, models)
+    }
+
+    #[test]
+    fn a_provider_that_gives_no_list_keeps_its_last_until_its_key_is_gone() {
+        let mut last = HashMap::new();
+        let (id, models) = offered("openrouter", &["a", "b"]);
+        let ids = |l: Vec<ModelInfo>| -> Vec<String> {
+            l.into_iter().map(|m| m.model.model_id).collect()
+        };
+        let mut ask = |result| ids(current_lists(&mut last, vec![(id.clone(), result)]));
+        assert_eq!(ask(Ok(models)), ["a", "b"]);
+        assert_eq!(ask(Ok(Vec::new())), ["a", "b"], "it answered with an error");
+        let down = ws_context::BackendError::Transport {
+            backend: id.clone(),
+            message: "offline".to_owned(),
+        };
+        assert_eq!(ask(Err(down)), ["a", "b"]);
+        assert_eq!(ask(Ok(offered("openrouter", &["c"]).1)), ["c"], "replaced");
+        let no_key = ws_context::BackendError::MissingApiKey {
+            backend: id.clone(),
+        };
+        assert!(ask(Err(no_key)).is_empty());
+    }
+
+    #[test]
+    fn a_profiled_model_its_provider_dropped_is_not_offered() {
+        let profiled = vec![
+            (ModelRef::new("openrouter", "a"), true),
+            (ModelRef::new("openrouter", "a:batch"), true),
+            (ModelRef::new("offline", "mine"), true),
+        ];
+        let shown: Vec<_> = model_options(offered("openrouter", &["a"]).1, profiled, |_| false)
+            .into_iter()
+            .map(|o| (o.display_name, o.listed))
+            .collect();
+        assert_eq!(
+            shown,
+            [("mine".to_owned(), false), ("Name of a".to_owned(), true)]
         );
     }
 

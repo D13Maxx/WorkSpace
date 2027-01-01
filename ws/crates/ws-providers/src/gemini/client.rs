@@ -92,7 +92,8 @@ impl ChatBackend for GeminiBackend {
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>, BackendError> {
         let key = self.api_key()?;
-        let url = format!("{}/{API_VERSION}/models", self.base());
+        // The most it gives at once: it stops at 50 unless asked.
+        let url = format!("{}/{API_VERSION}/models?pageSize=1000", self.base());
         let resp = self
             .http
             .get(url)
@@ -169,6 +170,15 @@ fn parse_model_list(backend: &BackendId, body: &serde_json::Value) -> Vec<ModelI
             items
                 .iter()
                 .filter_map(|item| {
+                    // Embedding and picture models are listed too, and cannot chat.
+                    let methods = item
+                        .get("supportedGenerationMethods")
+                        .and_then(|v| v.as_array());
+                    if methods
+                        .is_some_and(|m| !m.iter().any(|v| v.as_str() == Some("generateContent")))
+                    {
+                        return None;
+                    }
                     let name = item.get("name").and_then(|v| v.as_str())?;
                     let id = strip_prefix(name);
                     let display = item
@@ -208,6 +218,20 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    #[test]
+    fn models_that_cannot_chat_are_left_out() {
+        let body = serde_json::json!({"models": [
+            {"name": "models/gemini-x", "supportedGenerationMethods": ["generateContent", "countTokens"]},
+            {"name": "models/embed-x", "supportedGenerationMethods": ["embedContent"]},
+            {"name": "models/unsaid"}
+        ]});
+        let ids: Vec<_> = parse_model_list(&BackendId::new("gemini"), &body)
+            .into_iter()
+            .map(|m| m.model.model_id)
+            .collect();
+        assert_eq!(ids, ["gemini-x", "unsaid"]);
+    }
 
     #[test]
     fn a_model_id_is_qualified_for_the_url_and_stripped_for_storage() {

@@ -133,6 +133,26 @@ impl ChatBackend for OpenAiBackend {
     }
 }
 
+/// Families OpenAI lists beside its chat models. Its list says nothing of what
+/// a model does, so these go by name.
+// shortcut: names, so a new kind of non-chat model shows until added here; use
+// a capability field if OpenAI's list ever gets one.
+const NOT_CHAT: [&str; 13] = [
+    "embedding",
+    "whisper",
+    "tts",
+    "transcribe",
+    "dall-e",
+    "image",
+    "sora",
+    "audio",
+    "realtime",
+    "moderation",
+    "babbage",
+    "davinci",
+    "-instruct",
+];
+
 /// Model ids come from the provider, never a hardcoded list.
 fn parse_model_list(backend: &BackendId, body: &serde_json::Value) -> Vec<ModelInfo> {
     body.get("data")
@@ -142,6 +162,10 @@ fn parse_model_list(backend: &BackendId, body: &serde_json::Value) -> Vec<ModelI
                 .iter()
                 .filter_map(|item| {
                     let id = item.get("id").and_then(|v| v.as_str())?;
+                    // A model the user trained is kept, whatever they called it.
+                    if !id.starts_with("ft:") && NOT_CHAT.iter().any(|n| id.contains(n)) {
+                        return None;
+                    }
                     Some(ModelInfo {
                         model: ModelRef::new(backend.clone(), id),
                         display_name: id.to_owned(),
@@ -167,7 +191,8 @@ mod tests {
         let backend = BackendId::new("openai");
         let body = serde_json::json!({
             "object": "list",
-            "data": [{"id": "gpt-a", "object": "model"}, {"id": "gpt-b", "object": "model"}]
+            "data": [{"id": "gpt-a", "object": "model"}, {"id": "gpt-b", "object": "model"},
+                     {"id": "text-embedding-3-large"}, {"id": "gpt-4o-mini-tts"}, {"id": "gpt-image-1"}]
         });
         let models = parse_model_list(&backend, &body);
         assert_eq!(models.len(), 2);

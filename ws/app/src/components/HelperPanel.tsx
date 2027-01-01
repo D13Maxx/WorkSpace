@@ -1,5 +1,5 @@
 import type { HelperEntry, HelperLog } from "../api";
-import { villain } from "../agents";
+import { retryReason, villain } from "../agents";
 import { I, Icon } from "./icons";
 import { ToolStep } from "./ToolStep";
 
@@ -38,7 +38,7 @@ export function Step({ entry, result }: { entry: HelperEntry; result?: Extract<H
       return (
         <div className="helper-note switched">
           <span className="muted">
-            {entry.error.includes("(429)") ? "Rate limited" : "Connection lost"}, trying again in {entry.wait_secs} s
+            {retryReason(entry.error)}, trying again in {entry.wait_secs} s
           </span>
           <pre>{entry.error}</pre>
         </div>

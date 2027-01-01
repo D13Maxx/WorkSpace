@@ -46,7 +46,8 @@ pub type ModelListResult =
 /// How often an in-progress reply is checkpointed.
 const DRAFT_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
 
-/// The waits before each retry of a dropped connection, for apps to pass to
+/// The waits before each retry of a dropped connection, a rate limit or a
+/// provider's outage, for apps to pass to
 /// [`Orchestrator::with_reconnect_waits`]: about two minutes in all, enough
 /// for the network to come back after a laptop wakes.
 pub const RECONNECT_WAITS: [Duration; 4] = [
@@ -56,6 +57,9 @@ pub const RECONNECT_WAITS: [Duration; 4] = [
     Duration::from_secs(60),
 ];
 
+/// How long a provider has to say which models it offers.
+const MODEL_LIST_WAIT: Duration = Duration::from_secs(20);
+
 /// The context builder asks for at most one summary per turn. A second request
 /// means the loop is not converging, which is a bug rather than a retry.
 const MAX_SUMMARY_ROUNDS: usize = 1;
@@ -64,6 +68,25 @@ const MAX_SUMMARY_ROUNDS: usize = 1;
 /// past this is looping, and every round costs money. Sized for a skill like
 /// Understand-Anything's /understand, which runs dozens of steps in one turn.
 const MAX_TOOL_ROUNDS: usize = 80;
+
+/// How many rounds are left when an agent is told so: time to finish what it
+/// is on, then a last call.
+const ROUNDS_LEFT_NOTED: [usize; 2] = [10, 3];
+
+/// Tell an agent whose rounds run out, at the end of its latest tool result,
+/// so it stops at a good place instead of in the middle of an edit.
+fn note_rounds_left(results: &mut [Part], left: usize, then: &str) {
+    if !ROUNDS_LEFT_NOTED.contains(&left) {
+        return;
+    }
+    if let Some(Part::ToolResult { content, .. }) = results.last_mut()
+        && let Some(Part::Text { text }) = content.last_mut()
+    {
+        text.push_str(&format!(
+            "\n\n[Workspace: {left} rounds of tool calls are left, then {then}. Start nothing new. Finish the change you are on, check that the code still works, and stop any program you started. Then say what is done and what is left.]"
+        ));
+    }
+}
 
 /// Cap on one tool result, in characters. A whole-file read can otherwise be
 /// larger than the model's window, and a message is never split.
@@ -174,6 +197,38 @@ fn trim_history(messages: &mut [RenderedMessage], budget: u32) {
     }
 }
 
+/// Start a reply, and give up on it if the model goes silent: a provider can
+/// keep a dead request's connection open for as long as it is waited on.
+async fn start_reply(
+    backend: &dyn ChatBackend,
+    request: BackendRequest,
+    cancel: &CancellationToken,
+) -> std::result::Result<futures_util::stream::BoxStream<'static, BackendEvent>, BackendError> {
+    use futures_util::StreamExt as _;
+    let Some(limit) = backend.quiet_limit() else {
+        return backend.stream(request, cancel.clone()).await;
+    };
+    let silent = BackendError::Silent {
+        backend: backend.id(),
+        minutes: limit.as_secs() / 60,
+    };
+    let stream = tokio::time::timeout(limit, backend.stream(request, cancel.clone()))
+        .await
+        .map_err(|_| silent.clone())??;
+    Ok(futures_util::stream::unfold(Some(stream), move |stream| {
+        let silent = silent.clone();
+        async move {
+            let mut stream = stream?;
+            match tokio::time::timeout(limit, stream.next()).await {
+                Ok(event) => event.map(|e| (e, Some(stream))),
+                // Dropping the stream closes the connection.
+                Err(_) => Some((BackendEvent::Error(silent), None)),
+            }
+        }
+    })
+    .boxed())
+}
+
 /// Send `request` and gather the reply's text; the error is the backend's message.
 async fn collect_text(
     backend: &dyn ChatBackend,
@@ -181,8 +236,7 @@ async fn collect_text(
     cancel: &CancellationToken,
 ) -> std::result::Result<String, String> {
     use futures_util::StreamExt as _;
-    let mut stream = backend
-        .stream(request, cancel.clone())
+    let mut stream = start_reply(backend, request, cancel)
         .await
         .map_err(|e| e.to_string())?;
     let mut text = String::new();
@@ -490,16 +544,24 @@ impl Orchestrator {
     /// Ask every backend for its models.
     ///
     /// Failures are returned per backend rather than aborting: one provider
-    /// being unreachable or unconfigured must not empty the whole picker.
+    /// being unreachable or unconfigured must not empty the whole picker. They
+    /// are asked side by side, and one that does not answer is given up on.
     pub async fn list_all_models(&self) -> Vec<(BackendId, ModelListResult)> {
-        let mut out = Vec::new();
-        for id in self.backend_ids() {
-            let Some(backend) = self.backends.get(&id) else {
-                continue;
-            };
-            out.push((id, backend.list_models().await));
-        }
-        out
+        futures_util::future::join_all(self.backend_ids().into_iter().filter_map(|id| {
+            let backend = self.backends.get(&id)?;
+            Some(async move {
+                let list = tokio::time::timeout(MODEL_LIST_WAIT, backend.list_models())
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(BackendError::Transport {
+                            backend: id.clone(),
+                            message: "no model list in time".to_owned(),
+                        })
+                    });
+                (id, list)
+            })
+        }))
+        .await
     }
 
     fn backend(&self, id: &BackendId) -> Result<Arc<dyn ChatBackend>> {
@@ -970,6 +1032,10 @@ impl Orchestrator {
             .lock()
             .ok()
             .and_then(|mut c| c.remove(&conv));
+        // Out of rounds: kept as a run cut off, for the user to resume or end.
+        if matches!(result, Err(CoreError::OutOfRounds(_))) {
+            return result;
+        }
         if let Some(copy) = copy {
             if let Err(e) = (copy.seal)("Workspace team run") {
                 tracing::warn!(error = %e, folder = %copy.folder, "could not save the team's work");
@@ -981,8 +1047,8 @@ impl Orchestrator {
         result
     }
 
-    /// Chats whose team run was cut off when Workspace closed: kept, but
-    /// with no team working now.
+    /// Chats whose team run was cut off, when Workspace closed or the lead ran
+    /// out of rounds: kept, but with no team working now.
     #[must_use]
     pub fn interrupted_team_runs(&self) -> Vec<ConvId> {
         let working = self
@@ -1129,7 +1195,7 @@ impl Orchestrator {
         // Once per turn, so it stays the same across rounds and the provider's
         // prompt cache keeps working; find_symbol covers what changes meanwhile.
         let context = self.tools.as_ref().and_then(|t| t.context());
-        for _ in 0..MAX_TOOL_ROUNDS {
+        for left in (0..MAX_TOOL_ROUNDS).rev() {
             let (reply, calls) = self
                 .run_step(conv, &events, &cancel, context.as_deref())
                 .await?;
@@ -1138,7 +1204,12 @@ impl Orchestrator {
             }
             // Every call gets a result, even after a cancel: a tool call with
             // no result is a request the provider rejects on the next turn.
-            let results = self.run_tools(conv, calls, &events, &cancel, team).await;
+            let mut results = self.run_tools(conv, calls, &events, &cancel, team).await;
+            note_rounds_left(
+                &mut results,
+                left,
+                "you are paused until the user lets you go on",
+            );
             self.insert(
                 conv,
                 Some(reply),
@@ -1152,14 +1223,12 @@ impl Orchestrator {
                 return Ok(reply);
             }
         }
-        let error = format!("stopped after {MAX_TOOL_ROUNDS} rounds of tool calls");
         let _ = events
-            .send(TurnEvent::Failed {
-                message: None,
-                error: error.clone(),
+            .send(TurnEvent::Paused {
+                rounds: MAX_TOOL_ROUNDS,
             })
             .await;
-        Err(CoreError::ToolLoop(error))
+        Err(CoreError::OutOfRounds(MAX_TOOL_ROUNDS))
     }
 
     /// Run each requested tool, asking the user first where the host says to.
@@ -1967,7 +2036,7 @@ impl Orchestrator {
         });
         let mut reconnects = 0;
 
-        for _ in 0..MAX_AGENT_ROUNDS {
+        for left in (0..MAX_AGENT_ROUNDS).rev() {
             if cancel.is_cancelled() {
                 return ToolOutput::error("cancelled by the user");
             }
@@ -2044,12 +2113,12 @@ impl Orchestrator {
             let mut stop = StopReason::EndTurn;
             let mut failed = None;
             let mut dropped = false;
-            let mut limited = false;
-            let mut stream = match backend.stream(request, cancel.clone()).await {
+            let mut busy = false;
+            let mut stream = match start_reply(backend.as_ref(), request, cancel).await {
                 Ok(s) => Some(s),
                 Err(e) => {
                     dropped = matches!(e, BackendError::Transport { .. });
-                    limited = e.is_rate_limit();
+                    busy = e.is_temporary();
                     failed = Some(format!("could not start: {e}"));
                     None
                 }
@@ -2084,7 +2153,7 @@ impl Orchestrator {
                     }
                     BackendEvent::Error(e) => {
                         dropped = matches!(e, BackendError::Transport { .. });
-                        limited = e.is_rate_limit();
+                        busy = e.is_temporary();
                         failed = Some(format!("failed: {e}"));
                         break;
                     }
@@ -2097,8 +2166,9 @@ impl Orchestrator {
                 }
                 // A dropped connection is not the model's fault: wait and try
                 // the round again on the same one before falling back. A rate
-                // limit is waited out too, unless a fallback can go on now.
-                let wait_out = dropped || (limited && models.is_empty());
+                // limit, an outage or a silent model is waited out too, unless
+                // a fallback can go on now.
+                let wait_out = dropped || (busy && models.is_empty());
                 if let Some(&wait) = self.reconnect_waits.get(reconnects).filter(|_| wait_out) {
                     reconnects += 1;
                     step(
@@ -2255,6 +2325,11 @@ impl Orchestrator {
                     is_error: out.is_error,
                 });
             }
+            note_rounds_left(
+                &mut results,
+                left,
+                "you are stopped and your report is lost",
+            );
             messages.push(RenderedMessage {
                 source_id: MsgId::new(),
                 role: Role::Tool,
@@ -2434,7 +2509,7 @@ impl Orchestrator {
             .await;
 
         let backend = self.backend(&target.backend)?;
-        let stream = match backend.stream(request, cancel.clone()).await {
+        let stream = match start_reply(backend.as_ref(), request, &cancel).await {
             Ok(s) => s,
             Err(e) if may_retry && e.is_temporary() => return Err(e.into()),
             Err(e) => {

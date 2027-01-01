@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { ToolArgs } from "./components/ToolArgs";
 import { AgentView } from "./components/AgentView";
-import { latestWorkers, teamChat } from "./agents";
+import { latestWorkers, retryReason, teamChat } from "./agents";
+import { gone, goneFromTeam } from "./models";
 import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, ask, claudeFirst, pickFolder, preferredModel, rememberModel, type BoardEntry, type ContextView, type HelperLog, type ModelOption, type TeamLine, type Thread, type TurnEvent } from "./api";
@@ -27,6 +28,9 @@ import { gitChanged, lineBlameEnabled, setLineBlameEnabled } from "./git";
 import { DEFAULT_KEYMAP, comboOf, keysFor, normalize, parseKeymap } from "./keymap";
 import { setVimEnabled, setWindowCommands, vimEnabled } from "./vim";
 import { I, Icon } from "./components/icons";
+
+/** How long a list of models is good for. */
+const MODELS_FRESH = 60 * 60 * 1000;
 
 /** The chat pane's width is the user's; these only keep the panes usable. */
 const MIN_CHAT = 300;
@@ -94,6 +98,8 @@ export default function App() {
     startedAt: number;
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // The chat whose last turn used up its rounds of tool calls, and how many.
+  const [paused, setPaused] = useState<{ conversation: string; rounds: number } | null>(null);
   // A tool call waiting for the user. The turn is paused until it is answered.
   // Helper agents run side by side, so several can wait at once: a queue.
   const [approvals, setApprovals] = useState<{ callId: string; name: string; args: string }[]>(
@@ -426,12 +432,39 @@ export default function App() {
   }, []);
   const bottomRef = useRef<HTMLDivElement>(null);
 
+  // When the models were last asked for.
+  const modelsAt = useRef(0);
   const refreshModels = useCallback(() => {
+    modelsAt.current = Date.now();
     api
       .listModels()
       .then(setModels)
-      .catch(() => setModels([]));
+      .catch(() => {}); // Keeps the list it has.
   }, []);
+  // Providers add and drop models while the app stays open: ask again every
+  // hour, and on coming back to a window left for a while.
+  useEffect(() => {
+    const ifOlder = (ms: number) => Date.now() - modelsAt.current >= ms && refreshModels();
+    const timer = setInterval(() => ifOlder(MODELS_FRESH), 60_000);
+    const onFocus = () => ifOlder(MODELS_FRESH / 4);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [refreshModels]);
+
+  // The team's picks that no longer work, to say so before a team starts.
+  const [badPicks, setBadPicks] = useState<string[]>([]);
+  useEffect(() => {
+    if (showSettings) return; // Read again once Settings closes: they may be fixed.
+    Promise.all([api.workerModel(), api.workerFallbacks(), api.roleModels()])
+      .then(([w, f, r]) => setBadPicks(goneFromTeam(models, w, f, r)))
+      .catch(() => setBadPicks([]));
+  }, [models, showSettings]);
+  useEffect(() => {
+    if (showSettings) refreshModels();
+  }, [showSettings, refreshModels]);
 
   const refreshConversations = useCallback(async () => {
     try {
@@ -477,6 +510,7 @@ export default function App() {
       setStreaming("");
       setReasoning("");
       setError(null);
+      setPaused(null);
       setStatus(null);
       setPrefill(null);
       setLiveHelpers({});
@@ -488,6 +522,7 @@ export default function App() {
       let reasoned = "";
       // choose_location calls, so the folder picked for the agent shows in the explorer.
       const choosing = new Set<string>();
+      let outOfRounds = false;
       try {
         await run((event) => {
           switch (event.type) {
@@ -568,8 +603,12 @@ export default function App() {
               // The cut-off text is kept as a failed sibling; the retry streams fresh.
               text = "";
               setStreaming("");
-              setStatus(`${event.error.includes("(429)") ? "Rate limited" : "Connection lost"}. Trying again in ${event.wait_secs} s…`);
+              setStatus(`${retryReason(event.error)}. Trying again in ${event.wait_secs} s…`);
               void refreshThread(conversation);
+              break;
+            case "paused":
+              outOfRounds = true;
+              setPaused({ conversation, rounds: event.rounds });
               break;
             case "failed":
               setError(event.error);
@@ -579,7 +618,8 @@ export default function App() {
           }
         });
       } catch (e) {
-        setError(String(e));
+        // A pause ends the turn too, but its banner says so.
+        if (!outOfRounds) setError(String(e));
       } finally {
         setStreaming(null);
         setReasoning("");
@@ -604,7 +644,10 @@ export default function App() {
     [active, consume, thread],
   );
 
-  // Team runs cut off when Workspace closed. Checked again whenever a turn ends.
+  const onContinue = () =>
+    void onSend("Carry on from where you stopped: your rounds of tool calls ran out. First check that your last change is complete and the code works, then finish what is left.", false);
+
+  // Team runs cut off, when Workspace closed or the lead ran out of rounds. Checked again whenever a turn ends.
   const [interrupted, setInterrupted] = useState<string[]>([]);
   useEffect(() => {
     if (busy) return;
@@ -612,7 +655,7 @@ export default function App() {
   }, [busy, active]);
   const onResumeTeam = () =>
     void onSend(
-      "Workspace closed while the team was working, and every worker stopped mid-task. Each role remembers its work up to then, the team chat so far is kept, and the team's copy of the project still holds their changes. Check where things stand, then carry on with the plan.",
+      "The team run was cut off before it finished: Workspace closed, or your rounds of tool calls ran out. Workers may have stopped mid-task. Each role remembers its work up to then, the team chat so far is kept, and the team's copy of the project still holds their changes. Check where things stand, then carry on with the plan.",
       true,
     );
   const onEndTeam = () => {
@@ -647,8 +690,9 @@ export default function App() {
   }, [models, refreshConversations]);
 
   /** Send `message` to the agent in a new chat working in `folder`, with the
-   *  model last picked (or a Claude when `claude`, which /understand needs). */
-  const startAgent = async (folder: string, file: string | null, title: string, message: string, claude = false) => {
+   *  model last picked (or a Claude when `claude`, which /understand needs).
+   *  With `coordinate`, the agent leads a team. */
+  const startAgent = async (folder: string, file: string | null, title: string, message: string, { claude = false, coordinate = false } = {}) => {
     const model = claude ? claudeFirst(models) : preferredModel(models, claudeFirst);
     try {
       const id = await api.createConversation(
@@ -661,7 +705,7 @@ export default function App() {
       setShowChats(false);
       // Before the turn starts: the effect that tracks the open folder runs later.
       await api.setWorkspace(folder, file);
-      await consume(id, (onEvent) => api.sendMessage(id, message, onEvent));
+      await consume(id, (onEvent) => api.sendMessage(id, message, onEvent, coordinate));
     } catch (e) {
       setError(String(e));
     }
@@ -731,12 +775,21 @@ export default function App() {
   }, []);
 
   // A blueprint window's Build with agent: the chat is here.
-  const startAgentRef = useRef(startAgent);
-  startAgentRef.current = startAgent;
+  /** Build a blueprint: all of it with a team, in Coordinate mode; a change with one agent. */
+  const startBuild = async (b: { root: string; path: string; prompt: string; team: boolean }) => {
+    if (b.team && badPicks.length) {
+      const list = badPicks.map((p) => `• ${p}`).join("\n");
+      const yes = await ask(`A build uses your team, and workers on these models will fail, as their provider no longer offers them:\n\n${list}\n\nBuild anyway? Cancel opens Settings, to pick others under Team mode.`);
+      if (!yes) return setShowSettings(true);
+    }
+    await startAgent(b.root, b.path, `Build: ${baseName(b.path)}`, b.prompt, { coordinate: b.team });
+  };
+  const startBuildRef = useRef(startBuild);
+  startBuildRef.current = startBuild;
   useEffect(() => {
-    const off = listen<{ root: string; path: string; prompt: string }>("blueprint-build", ({ payload }) => {
+    const off = listen<{ root: string; path: string; prompt: string; team: boolean }>("blueprint-build", ({ payload }) => {
       void getCurrentWindow().setFocus();
-      void startAgentRef.current(payload.root, payload.path, `Build: ${baseName(payload.path)}`, payload.prompt);
+      void startBuildRef.current(payload);
     });
     return () => void off.then((f) => f());
   }, []);
@@ -747,7 +800,7 @@ export default function App() {
     setGraphFor(null);
     addFolder(folder);
     setOpenFile(null);
-    void startAgent(folder, null, `Knowledge graph: ${baseName(folder)}`, "/understand", true);
+    void startAgent(folder, null, `Knowledge graph: ${baseName(folder)}`, "/understand", { claude: true });
   };
 
   const onSelectBranch = useCallback(
@@ -1054,6 +1107,7 @@ export default function App() {
               >
                 <option value={`${thread.backend}/${thread.model_id}`}>
                   {modelNames.get(thread.model_id) ?? thread.model_id}
+                  {gone(models, thread) ? " (not available now)" : ""}
                 </option>
                 {Object.entries(
                   models
@@ -1148,7 +1202,7 @@ export default function App() {
 
             {!busy && active && interrupted.includes(active) && (
               <div className="status-banner resume-banner" role="status">
-                <span>This team run stopped when Workspace closed.</span>
+                <span>This team run stopped before it finished.</span>
                 <button className="primary" onClick={onResumeTeam}>
                   Resume
                 </button>
@@ -1157,7 +1211,21 @@ export default function App() {
                 </button>
               </div>
             )}
-            <Composer onSend={onSend} onStop={onStop} busy={busy} />
+            {!busy && active && paused?.conversation === active && !interrupted.includes(active) && (
+              <div className="status-banner resume-banner" role="status">
+                <span>Paused after {paused.rounds} rounds of tool calls, so a stuck agent cannot run up costs. Nothing is lost.</span>
+                <button className="primary" onClick={onContinue}>
+                  Continue
+                </button>
+              </div>
+            )}
+            <Composer
+              onSend={onSend}
+              onStop={onStop}
+              busy={busy}
+              badPicks={badPicks}
+              onFixPicks={() => setShowSettings(true)}
+            />
           </>
         ) : (
           <div className="empty">

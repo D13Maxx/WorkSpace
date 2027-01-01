@@ -113,6 +113,8 @@ pub struct AppState {
     pub runner: crate::run::Runner,
     /// The shells in the terminal panel.
     pub terminals: crate::run::Terminals,
+    /// The last list of models each provider gave, for when it gives none.
+    pub model_lists: Mutex<HashMap<BackendId, Vec<ws_context::ModelInfo>>>,
     /// Cancellation handles for turns currently streaming, by conversation.
     /// A conversation can have at most one turn in flight.
     running: Mutex<HashMap<ConvId, CancellationToken>>,
@@ -235,6 +237,7 @@ impl AppState {
                 tauri::async_runtime::spawn(async move { late.connect().await });
                 mcp
             },
+            model_lists: Mutex::default(),
             running: Mutex::new(HashMap::new()),
         })
     }

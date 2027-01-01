@@ -382,6 +382,11 @@ async fn drive(
                 orch.answer_question(&call_id, answer);
             }
             TurnEvent::Failed { error, .. } => eprintln!("\nfailed: {error}"),
+            TurnEvent::Paused { rounds } => {
+                eprintln!(
+                    "\npaused after {rounds} rounds of tool calls; send another message to go on"
+                );
+            }
             _ => {}
         }
     }

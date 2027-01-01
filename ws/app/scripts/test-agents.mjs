@@ -1,7 +1,12 @@
 // Checks the agent view's worker statuses: `node scripts/test-agents.mjs`.
 import assert from "node:assert/strict";
 
-const { board, latestWorkers, teamChat } = await import("../src/agents.ts");
+const { board, latestWorkers, retryReason, teamChat } = await import("../src/agents.ts");
+
+assert.equal(retryReason("could not start: openrouter rejected the request (429): slow down"), "Rate limited");
+assert.equal(retryReason("failed: openrouter rejected the request (503): Upstream error"), "The provider is having trouble");
+assert.equal(retryReason("failed: openrouter sent nothing for 10 minutes"), "The model went silent");
+assert.equal(retryReason("failed: could not reach openrouter: reset"), "Connection lost");
 
 const msg = (role, extra = {}) => ({ role, tool_calls: [], tool_results: [], ...extra });
 const dispatch = (id, agent) => ({ call_id: id, name: "dispatch_agent", args: JSON.stringify({ agent, prompt: `job ${id}` }) });
