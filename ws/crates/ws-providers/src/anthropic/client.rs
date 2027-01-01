@@ -79,7 +79,8 @@ impl ChatBackend for AnthropicBackend {
         let key = self.api_key()?;
         let resp = self
             .http
-            .get(self.url("/v1/models"))
+            // The most it gives at once: it stops at 20 unless asked.
+            .get(self.url("/v1/models?limit=1000"))
             .header("x-api-key", key.expose())
             .header("anthropic-version", API_VERSION)
             .send()

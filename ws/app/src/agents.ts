@@ -27,6 +27,14 @@ function arg(args: string, key: string): string {
   }
 }
 
+/** Why a model is being tried again, in a few words, from its provider's error. */
+export function retryReason(error: string): string {
+  if (error.includes("(429)")) return "Rate limited";
+  if (/\(5\d\d\)/.test(error)) return "The provider is having trouble";
+  if (error.includes("sent nothing for")) return "The model went silent";
+  return "Connection lost";
+}
+
 /** The workers dispatched since the user's last message, oldest first. */
 export function latestWorkers(
   thread: Thread | null,

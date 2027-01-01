@@ -15,6 +15,7 @@ import { html } from "@codemirror/lang-html";
 import { java } from "@codemirror/lang-java";
 import { markdown } from "@codemirror/lang-markdown";
 import { javascript } from "@codemirror/lang-javascript";
+import { php } from "@codemirror/lang-php";
 import { python } from "@codemirror/lang-python";
 import { rust } from "@codemirror/lang-rust";
 import { stex } from "@codemirror/legacy-modes/mode/stex";
@@ -119,6 +120,9 @@ function language(ext: string): Extension {
     case "mdx":
       // Prose: long lines wrap instead of scrolling sideways.
       return [markdown(), EditorView.lineWrapping];
+    case "php":
+      // HTML outside <?php … ?>, as PHP itself reads a file.
+      return php();
     case "py":
       return python();
     case "rs":

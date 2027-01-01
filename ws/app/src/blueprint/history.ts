@@ -46,11 +46,13 @@ export function copyParts(bp: Blueprint, ids: Iterable<string>): string {
     parts: bp.parts.filter((p) => chosen.has(p.id)).map(({ code: _code, ...p }) => p),
     wires: bp.wires.filter((w) => chosen.has(w.from) && chosen.has(w.to)),
     sandbox: undefined,
+    built: undefined,
+    handed: undefined,
   });
 }
 
 /** "API 2" after "API", past any name already used. */
-function freshLabel(label: string, taken: Set<string>): string {
+export function freshLabel(label: string, taken: Set<string>): string {
   if (!taken.has(label)) return label;
   const base = label.replace(/ \d+$/, "");
   let n = 2;

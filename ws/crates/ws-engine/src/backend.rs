@@ -245,6 +245,10 @@ impl ChatBackend for LocalBackend {
         }
     }
 
+    fn quiet_limit(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     async fn stream(
         &self,
         request: BackendRequest,

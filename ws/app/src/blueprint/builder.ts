@@ -282,7 +282,7 @@ ${list}`;
 }
 
 /** The first JSON object in a model's reply. */
-function jsonIn(reply: string): Record<string, unknown> {
+export function jsonIn(reply: string): Record<string, unknown> {
   const start = reply.indexOf("{");
   const end = reply.lastIndexOf("}");
   if (start < 0 || end <= start) throw new Error("The model did not answer with a part.");

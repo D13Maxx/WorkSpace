@@ -32,6 +32,10 @@ pub enum CoreError {
     #[error("{0}")]
     ToolLoop(String),
 
+    /// A turn used up its rounds. Nothing is broken: the user can let it go on.
+    #[error("paused after {0} rounds of tool calls")]
+    OutOfRounds(usize),
+
     #[error(transparent)]
     Backend(#[from] ws_context::BackendError),
 }

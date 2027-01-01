@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "test": "node scripts/test-catalog.mjs && node scripts/test-blueprint.mjs && node scripts/test-timeline.mjs && node scripts/test-history.mjs && node scripts/test-builder.mjs && node scripts/test-markdown.mjs && node scripts/test-fuzzy.mjs && node scripts/test-lsp-edits.mjs && node scripts/test-keymap.mjs && node scripts/test-debug-stops.mjs && node scripts/test-agents.mjs",
+    "test": "node scripts/test-catalog.mjs && node scripts/test-blueprint.mjs && node scripts/test-timeline.mjs && node scripts/test-history.mjs && node scripts/test-handoff.mjs && node scripts/test-draw.mjs && node scripts/test-builder.mjs && node scripts/test-markdown.mjs && node scripts/test-fuzzy.mjs && node scripts/test-lsp-edits.mjs && node scripts/test-keymap.mjs && node scripts/test-debug-stops.mjs && node scripts/test-agents.mjs && node scripts/test-models.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },
@@ -17,6 +17,7 @@
     "@codemirror/lang-java": "6.0.2",
     "@codemirror/lang-javascript": "6.2.5",
     "@codemirror/lang-markdown": "6.5.2",
+    "@codemirror/lang-php": "6.0.2",
     "@codemirror/lang-python": "6.2.1",
     "@codemirror/lang-rust": "6.0.2",
     "@codemirror/language": "6.12.4",
@@ -35,7 +36,7 @@
     "@xterm/xterm": "6.0.0",
     "@xyflow/react": "12.12.0",
     "codemirror": "6.0.2",
-    "dompurify": "3.4.16",
+    "dompurify": "3.5.2",
     "marked": "18.0.14",
     "react": "^19.3.0",
     "react-dom": "^19.3.0"
@@ -47,6 +48,6 @@
     "@vitejs/plugin-react": "^5.1.0",
     "jsdom": "30.1.1",
     "typescript": "^5.9.0",
-    "vite": "^8.3.0"
+    "vite": "^8.3.7"
   }
 }

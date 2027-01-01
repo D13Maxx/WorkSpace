@@ -1,7 +1,8 @@
 // Checks the parts builder: `node scripts/test-builder.mjs`.
 import assert from "node:assert/strict";
 import { buildConnectorFree, buildPartFree, parseAiConnector, parseAiPart, partPrompt } from "../src/blueprint/builder.ts";
-import { CONNECTORS, buildPrompt, emptyBlueprint, simulate } from "../src/blueprint/model.ts";
+import { buildPrompt } from "../src/blueprint/handoff.ts";
+import { CONNECTORS, emptyBlueprint, simulate } from "../src/blueprint/model.ts";
 
 const setting = (t, key) => t.settings?.find((s) => s.key === key);
 

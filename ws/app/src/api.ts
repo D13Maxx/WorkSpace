@@ -220,14 +220,18 @@ export interface ModelOption {
   model_id: string;
   display_name: string;
   unprofiled: boolean;
+  /** Its provider's own list has it; false for one known only from a saved profile, and for local ones. */
+  listed: boolean;
 }
 
 /** The model last picked in a chat. Work that starts without one (a new
  *  chat, Build with agent, the parts builder) uses it. Per viewer. */
 const LAST_MODEL = "ws.lastModel";
-export function rememberModel(backend: string, modelId: string) {
+/** The model picked in the Workshop's describe window, apart from the chats': viewing a chat changes theirs. */
+export const DRAW_MODEL = "ws.drawModel";
+export function rememberModel(backend: string, modelId: string, key = LAST_MODEL) {
   try {
-    localStorage.setItem(LAST_MODEL, JSON.stringify({ backend, modelId }));
+    localStorage.setItem(key, JSON.stringify({ backend, modelId }));
   } catch {
     // Not remembered: the fallback picks instead.
   }
@@ -238,9 +242,9 @@ export const claudeFirst = (models: ModelOption[]) =>
   models.find((m) => m.backend === "anthropic" && m.model_id.includes("sonnet")) ?? models.find((m) => m.backend === "anthropic") ?? models[0];
 
 /** The model last picked, if it is still on offer; else `fallback`'s choice. */
-export function preferredModel(models: ModelOption[], fallback: (models: ModelOption[]) => ModelOption | undefined) {
+export function preferredModel(models: ModelOption[], fallback: (models: ModelOption[]) => ModelOption | undefined, key = LAST_MODEL) {
   try {
-    const last = JSON.parse(localStorage.getItem(LAST_MODEL) ?? "null") as { backend?: string; modelId?: string } | null;
+    const last = JSON.parse(localStorage.getItem(key) ?? "null") as { backend?: string; modelId?: string } | null;
     const hit = last && models.find((m) => m.backend === last.backend && m.model_id === last.modelId);
     if (hit) return hit;
   } catch {
@@ -307,6 +311,8 @@ export type TurnEvent =
   | { type: "completed"; message: string; stop_reason: unknown }
   /** The connection dropped (as when the laptop slept); the step starts again as a new reply. */
   | { type: "retrying"; error: string; wait_secs: number }
+  /** Out of rounds of tool calls: all it did is kept, and another message lets it go on. */
+  | { type: "paused"; rounds: number }
   | { type: "failed"; message: string | null; error: string };
 
 /** A GGUF file, as read from its header without loading it. */
@@ -672,8 +678,8 @@ export const api = {
   blueprintDirty: (dirty: boolean) => invoke<void>("blueprint_dirty", { dirty }),
   unsavedBlueprints: () => invoke<number>("unsaved_blueprints"),
   /** One question to a model, outside any chat; nothing is stored. */
-  askModel: (backend: string, modelId: string, system: string, prompt: string) =>
-    invoke<string>("ask_model", { backend, modelId, system, prompt }),
+  askModel: (backend: string, modelId: string, system: string, prompt: string, maxTokens?: number) =>
+    invoke<string>("ask_model", { backend, modelId, system, prompt, maxTokens }),
   /** Start what the agent built, measure each part through its probe, stop it.
    *  `dir` is the blueprint's folder inside `root`. */
   sandboxRun: (root: string, dir: string, spec: Sandbox, seconds: number, concurrency: number, onProgress: (status: string) => void) => {

@@ -44,7 +44,6 @@ import {
   CONNECTORS,
   PARTS,
   accepts,
-  buildPrompt,
   byCategory,
   calibrate,
   contractOf,
@@ -83,9 +82,11 @@ import {
   type Tunable,
   type Wire,
 } from "../blueprint/model";
+import { buildPrompt, changePrompt, changesOf, snapshot } from "../blueprint/handoff";
 import { copyParts, emptyHistory, pasteParts, record, redo, undo } from "../blueprint/history";
 import { play, type Moment } from "../blueprint/timeline";
 import { I, Icon } from "./icons";
+import { BlueprintDraw } from "./BlueprintDraw";
 import { BlueprintRun, type Setup } from "./BlueprintRun";
 
 /** Where a blueprint file is: `path` inside the folder `root`. */
@@ -102,7 +103,8 @@ interface Props {
   version: number;
   header: (actions: ReactNode) => ReactNode;
   /** Hand the finished blueprint, saved as `file`, to the agent as this request. */
-  onBuild: (prompt: string, file: BlueprintPath) => void;
+  /** `team`: with a lead and workers, as for all of it; one agent makes a change. */
+  onBuild: (prompt: string, file: BlueprintPath, team: boolean) => void;
   onDirty?: (dirty: boolean) => void;
   /** Saved as `file`; `first` when an untitled blueprint got its file. */
   onSaved?: (file: BlueprintPath, first: boolean) => void;
@@ -145,11 +147,11 @@ const inField = (at: EventTarget | null) => at instanceof Element && !!at.closes
 
 const ARROWS: Record<string, [number, number] | undefined> = { ArrowLeft: [80, 0], ArrowRight: [-80, 0], ArrowUp: [0, 80], ArrowDown: [0, -80] };
 
-type PartData = { part: Part; type: PartType; stats?: Moment; down: boolean; level?: Finding["level"] };
+type PartData = { part: Part; type: PartType; stats?: Moment; down: boolean; level?: Finding["level"]; edit?: "new" | "changed" };
 type PartNodeT = Node<PartData, "part">;
 
 function PartNode({ id, data, selected }: NodeProps<PartNodeT>) {
-  const { part, type, stats, down, level } = data;
+  const { part, type, stats, down, level, edit } = data;
   const ports = portsOf(type);
   const ins = ports.filter((p) => p.dir === "in");
   const outs = ports.filter((p) => p.dir === "out");
@@ -182,7 +184,10 @@ function PartNode({ id, data, selected }: NodeProps<PartNodeT>) {
             {p.name}
           </span>
         ))}
-      <div className="bp-part-type">{type.name}</div>
+      <div className="bp-part-type">
+        {type.name}
+        {edit && <span className="bp-edit" title="Since it was last built">{edit}</span>}
+      </div>
       <div className="bp-part-label">{part.label}</div>
       {stats && (
         <div className="bp-part-stats">
@@ -252,7 +257,7 @@ export function BlueprintWindow({ root, path, dir }: { root: string | null; path
         onSource={(f) => void emitTo("main", "blueprint-source", f)}
         onOpenCode={(root, path) => void emitTo("main", "open-code", { root, path })}
         // The chat lives in the main window, which starts the agent.
-        onBuild={(prompt, f) => void emitTo("main", "blueprint-build", { ...f, prompt })}
+        onBuild={(prompt, f, team) => void emitTo("main", "blueprint-build", { ...f, prompt, team })}
         header={(actions) => (
           <header>
             {file ? (
@@ -314,6 +319,7 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
   const [sandbox, setSandbox] = useState<{ running: boolean; status: string; report?: SandboxReport; error?: string } | null>(null);
   // The full inventory (search, every part and connector) over the canvas.
   const [inventory, setInventory] = useState(false);
+  const [describing, setDescribing] = useState(false);
   const [uses, setUses] = useState(readUses);
   const used = (id: string) => setUses(countUse(id));
   const dirtyRef = useRef(dirty);
@@ -458,7 +464,9 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
     const moved = bpRef.current && move(history.current, bpRef.current);
     if (!moved) return;
     history.current = moved.history;
-    const next = withLibrary(moved.bp, libRef.current);
+    // What was built, or handed over to be, is a fact and not a step to undo.
+    const { built, handed } = bpRef.current!;
+    const next = withLibrary({ ...moved.bp, built, handed }, libRef.current);
     bpRef.current = next;
     setBp(next);
     setDirty(blueprintText(next) !== clean.current);
@@ -466,6 +474,8 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
 
   // The check the build waits on is always at the drawn load with nothing failed.
   const base = useMemo(() => bp && simulate(bp), [bp]);
+  // Since the last build; null before there was one.
+  const changes = useMemo(() => bp && changesOf(bp), [bp]);
   const steady = setup.kind === "steady";
   const live = useMemo(() => (bp && running && steady ? simulate(bp, setup.scale, down) : base), [bp, running, steady, setup.scale, down, base]);
   // A long run of a big drawing takes a moment: typing does not wait for it.
@@ -486,7 +496,7 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
     setDown(new Set(next.kind === "outage" && busiest ? [busiest.id] : []));
     setPlaying(next.kind !== "steady" && !window.matchMedia("(prefers-reduced-motion: reduce)").matches);
   };
-  const problems = base?.findings.filter((f) => f.level === "error").length ?? 0;
+  const problems = base?.findings.filter((f) => f.level === "error") ?? [];
 
   const levels = useMemo(() => {
     const worst: Record<string, Finding["level"]> = {};
@@ -518,12 +528,13 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
             type: typeOf(bp, p),
             stats: now,
             down: !!now?.down,
+            edit: changes?.parts[p.id],
             level: use >= 1 ? "error" : levels[p.id] && levels[p.id] !== "info" ? levels[p.id] : use >= 0.7 ? "warning" : undefined,
           },
         };
       });
     });
-  }, [bp, frame, picked, levels]);
+  }, [bp, frame, picked, levels, changes]);
 
   const kinds = useMemo(() => new Map(bp ? connectorTypes(bp).map((c) => [c.id, c]) : []), [bp]);
   // A port id the part still has; otherwise none, so React Flow draws the wire to
@@ -729,13 +740,13 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
   });
 
   /** Write the blueprint; an untitled one asks where first. Null if not saved. */
-  const save = async (): Promise<BlueprintPath | null> => {
-    if (!bp) return null;
+  const save = async (drawing = bp): Promise<BlueprintPath | null> => {
+    if (!drawing) return null;
     let target = file;
     if (!target) {
       const picked = await saveDialog({
         title: "Save blueprint",
-        defaultPath: dir ? `${dir.replace(/[\\/]+$/, "")}\\${fileName(bp.name)}` : fileName(bp.name),
+        defaultPath: dir ? `${dir.replace(/[\\/]+$/, "")}\\${fileName(drawing.name)}` : fileName(drawing.name),
         filters: [{ name: "Blueprint", extensions: ["blueprint"] }],
       });
       if (!picked) return null;
@@ -754,7 +765,7 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
           if (!yes) return null;
         }
       }
-      const text = blueprintText(bp);
+      const text = blueprintText(drawing);
       await api.writeTextFile(target.root, target.path, text);
       written.current = text;
       clean.current = text;
@@ -822,12 +833,39 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
     };
   });
 
-  const build = async () => {
+  /** Open Run, at steady traffic, or close it. */
+  const showRun = (on: boolean) => {
+    setRunning(on);
+    setDown(new Set());
+    setSetup({ kind: "steady", scale: 1, seconds: setup.seconds });
+    setAt(0);
+    setPlaying(false);
+    // The results take part of the canvas: keep the whole drawing in what is left.
+    requestAnimationFrame(() => requestAnimationFrame(() => void flow.fitView({ duration: 200, maxZoom: 1.2 })));
+  };
+
+  /** Hand the drawing to the agent: all of it, or what changed since the last build. */
+  const build = async (what: "all" | "changes") => {
     if (!bp || !base) return;
-    const target = dirtyRef.current || !file ? await save() : file;
+    if (problems.length) {
+      const shown = problems.slice(0, 5).map((f) => `• ${f.text}`);
+      if (problems.length > shown.length) shown.push(`…and ${problems.length - shown.length} more`);
+      const yes = await ask(`Run finds ${problems.length === 1 ? "a problem" : `${problems.length} problems`} in this drawing:\n\n${shown.join("\n\n")}\n\nBuild it anyway? The agent is told about them. Cancel shows them, some with a button that fixes them.`);
+      if (!yes) {
+        showRun(true);
+        return;
+      }
+    }
+    // Remembered in the file as handed over; the agent marks it done.
+    const handed = { id: uid(), ...snapshot(bp) };
+    const next = { ...bp, handed };
+    const target = await save(next);
     if (!target) return;
+    setBp((b) => b && { ...b, handed });
     const sub = target.path.includes("/") ? target.path.slice(0, target.path.lastIndexOf("/")) : "";
-    onBuild(buildPrompt(forSave(bp), target.path, sub, base), target);
+    const drawing = forSave(next);
+    if (what === "changes" && changes) onBuild(changePrompt(drawing, target.path, sub, base, changes), target, false);
+    else onBuild(buildPrompt(drawing, target.path, sub, base), target, true);
   };
 
   /** Run what the agent built and measure each part, after showing what will run. */
@@ -910,17 +948,12 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
       >
         Source
       </button>
+      <button onClick={() => setDescribing(!describing)} disabled={!bp || !bp.parts.length} title="Say in words what to add, and have it drawn">
+        Describe
+      </button>
       <button
         className={running ? "primary" : ""}
-        onClick={() => {
-          setRunning(!running);
-          setDown(new Set());
-          setSetup({ kind: "steady", scale: 1, seconds: setup.seconds });
-          setAt(0);
-          setPlaying(false);
-          // The results take part of the canvas: keep the whole drawing in what is left.
-          requestAnimationFrame(() => requestAnimationFrame(() => void flow.fitView({ duration: 200, maxZoom: 1.2 })));
-        }}
+        onClick={() => showRun(!running)}
         disabled={!bp}
         title="Simulate traffic through the blueprint to find bugs, bottlenecks and deployment risks"
       >
@@ -953,13 +986,23 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
         {dirty ? "Discard changes" : "Reload"}
       </button>
       <button
-        className="primary"
-        onClick={() => void build()}
-        disabled={!bp || !bp.parts.length || problems > 0}
-        title={problems ? `Run finds ${problems} problem${problems > 1 ? "s" : ""} to fix first` : "Save, then have the agent write all of it in one go"}
+        className={changes ? "" : "primary"}
+        onClick={() => void build("all")}
+        disabled={!bp || !bp.parts.length || saving}
+        title={changes ? "Have a team of agents write all of it again, over what is there" : "Save, then have a team of agents write all of it in one go"}
       >
-        Build with agent
+        {changes ? "Rebuild all" : "Build with agent"}
       </button>
+      {changes && (
+        <button
+          className="primary"
+          onClick={() => void build("changes")}
+          disabled={!changes.summary.length || saving}
+          title={changes.summary.length ? `Have the agent update only this:\n${changes.summary.join("\n")}` : "Nothing has changed since it was last built"}
+        >
+          Build changes{changes.summary.length ? ` (${changes.summary.length})` : ""}
+        </button>
+      )}
     </>
   );
 
@@ -1001,13 +1044,24 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
               <Background gap={16} />
               <Controls showInteractive={false} />
             </ReactFlow>
-            {!bp.parts.length && (
-              <p className="bp-hint muted">
-                Drag parts here from the left (or click one). Then drag from a part&apos;s right dot to
-                another part&apos;s left dot to connect them, and press Run. Right-click a part or wire
-                for its details. Scroll with the wheel, arrows or two fingers; zoom with Ctrl+wheel or a pinch.
-                Shift+drag selects several; Ctrl+C and Ctrl+V copy them, and Ctrl+Z undoes.
-              </p>
+            {(describing || !bp.parts.length) && (
+              <BlueprintDraw
+                bp={bp}
+                onClose={() => setDescribing(false)}
+                latest={() => bpRef.current ?? bp}
+                onDrawn={(drawn, description) => {
+                  setDescribing(true);
+                  // The first drawing says what the whole system is, which the agent is told.
+                  const first = !bpRef.current?.parts.length;
+                  change(() => {
+                    const b = drawn.bp;
+                    return first ? { ...b, name: file ? b.name : drawn.name || b.name, description: b.description || description, stack: b.stack || drawn.stack } : b;
+                  });
+                  pick(drawn.ids);
+                  // Shown whole, once the new parts are measured.
+                  fitted.current = false;
+                }}
+              />
             )}
             {running && live && run && frame && (
               <BlueprintRun

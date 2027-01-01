@@ -291,23 +291,38 @@ async fn bad_json_arguments_become_an_error_result_not_a_failed_turn() {
 }
 
 #[tokio::test]
-async fn a_model_that_never_stops_calling_tools_is_cut_off() {
-    let h = harness(
-        (0..90)
-            .map(|i| Scripted::calls(&format!("c{i}"), "read_file", "{}"))
-            .collect(),
-    );
+async fn a_model_that_never_stops_calling_tools_is_warned_then_paused_and_can_go_on() {
+    let mut replies: Vec<_> = (0..80)
+        .map(|i| Scripted::calls(&format!("c{i}"), "read_file", "{}"))
+        .collect();
+    replies.push(Scripted::Text(vec!["finished".to_owned()]));
+    let h = harness(replies);
     let conv = h.conversation();
     let (tx, mut rx) = mpsc::channel(1024);
     let orch = h.orch.clone();
     let turn = tokio::spawn(async move { orch.run_turn(conv, tx, CancellationToken::new()).await });
-    let mut failed = false;
+    let mut paused = false;
     while let Some(e) = rx.recv().await {
-        failed |= matches!(e, TurnEvent::Failed { .. });
+        assert!(!matches!(e, TurnEvent::Failed { .. }), "nothing failed");
+        paused |= matches!(e, TurnEvent::Paused { rounds: 80 });
     }
     assert!(turn.await.unwrap().is_err());
-    assert!(failed, "the UI must be told why it stopped");
+    assert!(paused, "the UI must be told why it stopped");
     assert_eq!(h.tools.calls.lock().unwrap().len(), 80);
+
+    // Told while there is still time: after round 70, and once more near the end.
+    let requests = h.backend.requests();
+    assert!(!heard(&requests[69], "rounds of tool calls are left"));
+    assert!(heard(&requests[70], "10 rounds of tool calls are left"));
+    assert!(!heard(&requests[76], "3 rounds of tool calls are left"));
+    assert!(heard(&requests[77], "3 rounds of tool calls are left"));
+
+    // Every call has its result, so the next message goes straight on.
+    h.orch
+        .append_user_message(conv, vec![Part::text("go on")])
+        .unwrap();
+    run(&h, conv, true).await;
+    assert_eq!(h.roles(conv).last(), Some(&Role::Assistant));
 }
 
 #[tokio::test]
@@ -733,6 +748,9 @@ async fn a_worker_that_never_stops_calling_tools_is_stopped_at_the_round_limit()
         "50 rounds, then stop"
     );
     assert!(heard(requests.last().unwrap(), "stopped after 50 rounds"));
+    // requests[0] is the coordinator's.
+    assert!(!heard(&requests[40], "rounds of tool calls are left"));
+    assert!(heard(&requests[41], "10 rounds of tool calls are left"));
 }
 
 #[tokio::test]
@@ -1014,12 +1032,12 @@ fn rate_limit() -> Scripted {
     }
 }
 
-/// The worker's models when its first reply is rate limited, with these fallbacks.
-async fn rate_limited_worker(fallbacks: Vec<ModelRef>) -> (Vec<String>, usize) {
+/// The worker's models when its first reply is `trouble`, with these fallbacks.
+async fn troubled_worker(trouble: Scripted, fallbacks: Vec<ModelRef>) -> (Vec<String>, usize) {
     let h = harness_full(
         vec![
             dispatch("d1", "worker"),
-            rate_limit(),
+            trouble,
             Scripted::Text(vec!["done".to_owned()]),
             Scripted::Text(vec!["all done".to_owned()]),
         ],
@@ -1067,15 +1085,61 @@ async fn a_worker_gets_every_wait_again_for_each_step_it_is_rate_limited_on() {
 
 #[tokio::test]
 async fn a_rate_limited_worker_waits_and_retries_when_it_has_nowhere_else_to_go() {
-    let (models, retries) = rate_limited_worker(Vec::new()).await;
+    let (models, retries) = troubled_worker(rate_limit(), Vec::new()).await;
     assert_eq!(models, ["fake-1", "fake-1", "fake-1", "fake-1"]);
     assert_eq!(retries, 1);
 }
 
 #[tokio::test]
 async fn a_rate_limited_worker_with_a_fallback_moves_on_at_once() {
-    let (models, retries) = rate_limited_worker(vec![ModelRef::new("fake", "fake-2")]).await;
+    let (models, retries) =
+        troubled_worker(rate_limit(), vec![ModelRef::new("fake", "fake-2")]).await;
     assert_eq!(models, ["fake-1", "fake-1", "fake-2", "fake-1"]);
+    assert_eq!(retries, 0);
+}
+
+fn outage() -> Scripted {
+    Scripted::RefusesToStart {
+        error: ws_context::BackendError::Http {
+            backend: "fake".into(),
+            status: 503,
+            message: "Service temporarily unavailable".to_owned(),
+        },
+    }
+}
+
+#[tokio::test]
+async fn a_worker_waits_out_its_providers_outage_or_moves_to_a_fallback() {
+    let (models, retries) = troubled_worker(outage(), Vec::new()).await;
+    assert_eq!(models, ["fake-1", "fake-1", "fake-1", "fake-1"]);
+    assert_eq!(retries, 1);
+
+    let (models, retries) = troubled_worker(outage(), vec![ModelRef::new("fake", "fake-2")]).await;
+    assert_eq!(models, ["fake-1", "fake-1", "fake-2", "fake-1"]);
+    assert_eq!(retries, 0);
+}
+
+/// A reply that comes only after `minutes`; the tests' clock skips the wait.
+fn after(minutes: u64) -> Scripted {
+    Scripted::Delayed {
+        delay: std::time::Duration::from_secs(minutes * 60),
+        then: Box::new(Scripted::Text(vec!["late".to_owned()])),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_whose_model_goes_silent_is_not_waited_on_for_ever() {
+    let fallback = vec![ModelRef::new("fake", "fake-2")];
+    let (models, _) = troubled_worker(after(60), fallback.clone()).await;
+    assert_eq!(models, ["fake-1", "fake-1", "fake-2", "fake-1"]);
+
+    let (models, retries) = troubled_worker(after(60), Vec::new()).await;
+    assert_eq!(models, ["fake-1", "fake-1", "fake-1", "fake-1"]);
+    assert_eq!(retries, 1);
+
+    // Slow is not silent: a model that takes nine minutes is let finish.
+    let (models, retries) = troubled_worker(after(9), fallback).await;
+    assert_eq!(models, ["fake-1", "fake-1", "fake-1"]);
     assert_eq!(retries, 0);
 }
 
@@ -1893,6 +1957,52 @@ async fn a_team_run_keeps_its_copy_chat_and_memories_while_it_runs_and_forgets_t
 
     turn.await.unwrap().unwrap();
     assert_eq!(h.store.lock().unwrap().load_team_run(conv).unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_lead_out_of_rounds_leaves_its_run_to_resume() {
+    let h = harness_with(Vec::new(), worker_agents());
+    h.orch
+        .set_worker_model(Some(ModelRef::new("fake", "fake-2")));
+    h.tools
+        .copy
+        .lock()
+        .unwrap()
+        .replace(Arc::new(FakeTools::default()));
+    let conv = h.conversation();
+    let lead = |s| h.backend.script_for("fake-1", s);
+    lead(dispatch("d1", "implementer"));
+    lead(Scripted::calls("w1", "wait_for_team", "{}"));
+    for i in 0..78 {
+        lead(Scripted::calls(&format!("c{i}"), "read_file", "{}"));
+    }
+    h.backend
+        .script_for("fake-2", Scripted::Text(vec!["half done".to_owned()]));
+    let (tx, mut rx) = mpsc::channel(1024);
+    let orch = h.orch.clone();
+    let turn =
+        tokio::spawn(async move { orch.run_team_turn(conv, tx, CancellationToken::new()).await });
+    while rx.recv().await.is_some() {}
+    assert!(matches!(
+        turn.await.unwrap(),
+        Err(ws_core::CoreError::OutOfRounds(80))
+    ));
+    assert_eq!(h.orch.interrupted_team_runs(), vec![conv]);
+    assert!(
+        h.tools.sealed.lock().unwrap().is_empty(),
+        "its copy stays open"
+    );
+
+    // Resumed: the same copy, then sealed as any finished run's is.
+    lead(dispatch("d2", "implementer"));
+    lead(Scripted::calls("w2", "wait_for_team", "{}"));
+    lead(Scripted::Text(vec!["done".to_owned()]));
+    h.backend
+        .script_for("fake-2", Scripted::Text(vec!["all done".to_owned()]));
+    run_team(&h, conv).await;
+    assert_eq!(h.tools.reopened.lock().unwrap().len(), 1);
+    assert_eq!(*h.tools.sealed.lock().unwrap(), ["Workspace team run"]);
+    assert!(h.orch.interrupted_team_runs().is_empty());
 }
 
 #[tokio::test(start_paused = true)]

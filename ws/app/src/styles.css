@@ -501,6 +501,9 @@ select:focus {
   padding: 12px 20px 16px;
   align-items: flex-end;
 }
+.warn-block.composer-warning {
+  margin: 0 20px;
+}
 .composer textarea {
   resize: vertical;
   padding: 8px 12px;
@@ -1917,14 +1920,79 @@ button.danger {
   --xy-background-color: var(--bg);
 }
 
-.bp-hint {
+/* Describe a system: in the middle of an empty canvas, else at its top. */
+.bp-describe {
   position: absolute;
-  top: 40%;
+  z-index: 5;
+  top: 8px;
   left: 50%;
+  transform: translateX(-50%);
+  width: min(460px, calc(100% - 16px));
+  max-height: calc(100% - 16px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  background: var(--panel);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  font-size: 0.87rem;
+}
+
+.bp-describe.middle {
+  top: 50%;
   transform: translate(-50%, -50%);
-  max-width: 360px;
-  text-align: center;
-  pointer-events: none;
+  background: none;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.bp-describe h3,
+.bp-describe p {
+  margin: 0;
+}
+
+.bp-describe h3 {
+  font-size: 15px;
+  font-weight: 500;
+}
+
+.bp-describe ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+
+.bp-describe textarea {
+  width: 100%;
+  resize: vertical;
+}
+
+.bp-describe .row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.bp-describe select {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 8px;
+}
+
+/* New or changed since the last build. */
+.bp-part-type:has(.bp-edit) {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.bp-edit {
+  padding: 0 5px;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  color: var(--accent);
 }
 
 .bp-part {

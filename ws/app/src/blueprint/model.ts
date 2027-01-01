@@ -179,6 +179,19 @@ export interface Blueprint {
   customConnectors: ConnectorType[];
   /** How to run what the agent built, to measure it. */
   sandbox?: Sandbox;
+  /** The drawing as it was last built, to see what changed since (handoff.ts). */
+  built?: Built;
+  /** The drawing the agent was last asked to build, until it says it is done. */
+  handed?: Built & { id: string };
+}
+
+/** A drawing in the words the agent builds from. */
+export interface Built {
+  stack: string;
+  /** By part id: what it was, and where its code went. */
+  parts: Record<string, { brief: string; code?: string }>;
+  /** By wire id. */
+  wires: Record<string, string>;
 }
 
 const part = (p: Omit<PartType, "errorRate" | "replicas" | "stateful" | "source"> & Partial<PartType>): PartType => ({
@@ -203,9 +216,9 @@ type Layout = Record<string, { x: number; y: number }>;
 
 /** A blueprint read from a file; an empty file is a new blueprint. The file is
  *  text people and the agent edit by hand, so what is left out gets a default. */
-export function parseBlueprint(text: string, name: string): Blueprint {
-  if (!text.trim()) return emptyBlueprint(name);
-  const raw = JSON.parse(text) as Partial<Blueprint> & { layout?: Layout };
+export function parseBlueprint(source: string, name: string): Blueprint {
+  if (!source.trim()) return emptyBlueprint(name);
+  const raw = JSON.parse(source) as Partial<Blueprint> & { layout?: Layout };
   if (raw.version !== 1 || !Array.isArray(raw.parts) || !Array.isArray(raw.wires)) {
     throw new Error("This is not a Workspace blueprint (version 1).");
   }
@@ -226,8 +239,37 @@ export function parseBlueprint(text: string, name: string): Blueprint {
     return { ...v, id: w.id ?? `${w.from}-${w.to}-${i}`, kind: w.kind ?? "http", calls: w.calls ?? 1, notes: w.notes ?? "", ...only("op", word(op)), ...only("sends", word(sends)), ...only("retries", again && Math.ceil(again)), ...only("timeout", num(timeout, 3600)) };
   });
   const customParts = (Array.isArray(raw.customParts) ? raw.customParts : []).map(({ contract, ...t }) => ({ ...t, ...only("contract", normaliseContract(contract)) }));
-  const { sandbox, ...base } = rest;
-  return { ...emptyBlueprint(name), ...base, parts, wires, customParts, ...only("sandbox", normaliseSandbox(sandbox)) } as Blueprint;
+  const { sandbox, built, handed, done, ...base } = rest as typeof rest & { done?: unknown };
+  const asked = normaliseBuilt(handed);
+  const id = text(((handed ?? {}) as { id?: unknown }).id, 40);
+  // The agent marks a build done by its id: from then on that is what is built.
+  const finished = asked && id && done === id;
+  if (finished) {
+    for (const p of parts) if (p.code && asked.parts[p.id]) asked.parts[p.id].code = p.code;
+  }
+  return {
+    ...emptyBlueprint(name),
+    ...base,
+    parts,
+    wires,
+    customParts,
+    ...only("sandbox", normaliseSandbox(sandbox)),
+    ...only("built", finished ? asked : normaliseBuilt(built)),
+    ...only("handed", asked && id && !finished ? { ...asked, id } : undefined),
+  } as Blueprint;
+}
+
+/** What was built, whatever the file says; none without its parts. */
+function normaliseBuilt(v: unknown): Built | undefined {
+  const r = (typeof v === "object" && v !== null ? v : {}) as Record<string, unknown>;
+  if (typeof r.parts !== "object" || r.parts === null) return undefined;
+  const parts: Built["parts"] = {};
+  for (const [id, p] of Object.entries(r.parts)) {
+    const q = (typeof p === "object" && p !== null ? p : {}) as Record<string, unknown>;
+    if (typeof q.brief === "string") parts[id] = { brief: q.brief, ...(typeof q.code === "string" && q.code ? { code: q.code } : {}) };
+  }
+  const wires = Object.entries(typeof r.wires === "object" && r.wires ? r.wires : {}).filter((e): e is [string, string] => typeof e[1] === "string");
+  return { stack: typeof r.stack === "string" ? r.stack : "", parts, wires: Object.fromEntries(wires) };
 }
 
 /** `{ [key]: v }`, or nothing when `v` is: a file read back keeps no empty keys. */
@@ -685,7 +727,10 @@ export function simulate(bp: Blueprint, scale = 1, down: Set<string> = new Set()
       const sent = new Set(fieldsOf(w.sends));
       const missing = fieldsOf(found.takes).filter((f) => !sent.has(f));
       if (missing.length) {
-        add("error", "bug", `${name(w.from)} calls ${name(w.to)}.${op} without ${missing.join(", ")}: it sends ${[...sent].join(", ")}, and ${op} takes ${found.takes}.`, [w.from, w.to]);
+        add("error", "bug", `${name(w.from)} calls ${name(w.to)}.${op} without ${missing.join(", ")}: it sends ${[...sent].join(", ")}, and ${op} takes ${found.takes}.`, [w.from, w.to], {
+          label: `Send ${missing.join(", ")} too`,
+          apply: (b) => ({ ...b, wires: b.wires.map((x) => (x.id === w.id ? { ...x, sends: [...sent, ...missing].join(", ") } : x)) }),
+        });
       }
     } else if (!op && ops.length > 1) {
       add("warning", "bug", `Which of ${name(w.to)}'s operations does ${name(w.from)} call (${names})? Pick one on the wire.`, [w.from, w.to]);
@@ -795,7 +840,8 @@ export function simulate(bp: Blueprint, scale = 1, down: Set<string> = new Set()
     let enough = copies;
     while (s.load / (enough * each) >= 0.7) enough++;
     const more = copyable(p) ? runCopies([p.id], enough, `Run ${enough} copies`) : undefined;
-    if (s.utilization >= 1) {
+    // Exactly full still keeps up.
+    if (s.utilization > 1) {
       const need = hostedBy(typeOf(bp, p))
         ? "Ask its provider for a higher limit, send it less, or put the work behind a queue."
         : `It needs ${enough} copies, or less traffic sent its way.`;
@@ -866,88 +912,3 @@ export function simulate(bp: Blueprint, scale = 1, down: Set<string> = new Set()
 export const rate = (n: number) => (n >= 100 ? Math.round(n).toString() : n >= 1 ? n.toFixed(1) : n.toFixed(2));
 export const ms = (n: number) =>
   !Number.isFinite(n) ? "forever (overloaded)" : n >= 1000 ? `${(n / 1000).toFixed(1)} s` : `${Math.round(n)} ms`;
-
-// ---- hand-off to the agent ----------------------------------------------------
-
-/** The blueprint as a build request: everything the agent needs, in words. */
-export function buildPrompt(bp: Blueprint, file: string, dir: string, sim: SimResult): string {
-  const kinds = new Map(connectorTypes(bp).map((c) => [c.id, c]));
-  const byId = new Map(bp.parts.map((p) => [p.id, p]));
-  const lines: string[] = [];
-  lines.push(`Build the software system drawn in the blueprint \`${file}\`, in one go.`);
-  lines.push("");
-  lines.push(`Write all of it into ${dir ? `the folder \`${dir}\`` : "this folder"}: real, working code for every part, wired together as drawn. Make sensible choices where the blueprint is silent instead of asking. When you are done there must be a README saying how to run it, the config to run every part together locally (for several services, a docker-compose.yml), and tests for the core paths. Parts that do not depend on each other can be built side by side by helper agents. Run the tests, fix what fails, then summarise what you built.`);
-  lines.push("");
-  lines.push(`# ${bp.name}`);
-  if (bp.description.trim()) lines.push("", bp.description.trim());
-  if (bp.stack.trim()) lines.push("", `**Stack wanted:** ${bp.stack.trim()}`);
-  lines.push("", "## Parts");
-  for (const p of bp.parts) {
-    const t = typeOf(bp, p);
-    const copies = value(bp, p, "replicas");
-    const facts = [
-      t.name,
-      value(bp, p, "source") > 0 ? `starts ~${rate(value(bp, p, "source"))} requests/s` : "",
-      value(bp, p, "capacity") > 0 ? `must handle ${rate(sim.parts[p.id]?.load ?? 0)} req/s (limit ${rate(value(bp, p, "capacity"))} per copy)` : "",
-      value(bp, p, "latency") > 0 ? `about ${ms(value(bp, p, "latency"))} per request` : "",
-      copies > 1 ? `${copies} copies` : "",
-      t.stateful ? "holds data" : "",
-      p.memory && !t.stateful ? "keeps state in its own memory" : "",
-    ].filter(Boolean);
-    lines.push(`- **${p.label}** (id \`${p.id}\`; ${facts.join("; ")})${t.description ? ` — ${t.description}` : ""}`);
-    if (p.code) lines.push(`  - Its code so far: \`${p.code}\``);
-    if (p.notes.trim()) lines.push(`  - What it does: ${p.notes.trim().replace(/\n+/g, " ")}`);
-    if (t.ports?.length) {
-      const port = (x: Port) => `${x.name} (${x.kind === "*" ? "any connector" : (kinds.get(x.kind)?.name ?? x.kind)})`;
-      const ins = t.ports.filter((x) => x.dir === "in").map(port);
-      const outs = t.ports.filter((x) => x.dir === "out").map(port);
-      lines.push(`  - Ports: ${[ins.length ? `in ${ins.join(", ")}` : "", outs.length ? `out ${outs.join(", ")}` : ""].filter(Boolean).join("; ")}`);
-    }
-    const settings = (t.settings ?? []).map((x) => `${x.label} = ${p.values?.[x.key] ?? x.default}`).filter((x) => !x.endsWith("= "));
-    if (settings.length) lines.push(`  - Settings: ${settings.join("; ")}`);
-    const contract = contractOf(bp, p);
-    if (contract?.operations.length) {
-      lines.push(`  - Operations: ${contract.operations.map((o) => `${o.name}(${o.takes})${o.returns ? ` → ${o.returns}` : ""}`).join("; ")}`);
-    }
-    if (contract?.data.length) lines.push(`  - Keeps: ${contract.data.join("; ")}`);
-    if (contract?.rules.length) lines.push(`  - Rules: ${contract.rules.join("; ")}`);
-  }
-  lines.push("", "## Connections");
-  if (!bp.wires.length) lines.push("- (none)");
-  for (const w of bp.wires) {
-    const portName = (partId: string, port?: string) => {
-      const owner = byId.get(partId);
-      return (owner && typeOf(bp, owner).ports?.find((x) => x.id === port)?.name) || "";
-    };
-    const end = (partId: string, port?: string) => {
-      const label = byId.get(partId)?.label ?? partId;
-      const pn = portName(partId, port);
-      return pn ? `${label}.${pn}` : label;
-    };
-    const from = end(w.from, w.fromPort);
-    const to = end(w.to, w.toPort);
-    const c = kinds.get(w.kind);
-    const how = c ? `${c.name}, ${c.sync ? "waits for the answer" : "does not wait"}` : w.kind;
-    const calls = w.op ? `, calls ${w.op}${w.sends ? ` with ${w.sends}` : ""}` : "";
-    const again = retriesOf(w, c) ? `, retries up to ${w.retries} times (waits 1 s before the first, then twice as long each time)` : "";
-    const limit = c?.sync && w.timeout ? `, gives up after ${w.timeout} s` : "";
-    lines.push(`- ${from} → ${to}: ${how}${calls}${again}${limit}${w.calls !== 1 ? `, ${w.calls} calls per request` : ""}${w.notes.trim() ? ` — ${w.notes.trim()}` : ""}`);
-  }
-  const custom = [...bp.customParts.map((t) => `- Part "${t.name}": ${t.description || "(no description)"}`), ...bp.customConnectors.map((c) => `- Connector "${c.name}": ${c.description || "(no description)"}`)];
-  if (custom.length) lines.push("", "## Custom parts and connectors the user defined", ...custom);
-  lines.push("", "## What the simulation found");
-  for (const e of sim.entries) {
-    lines.push(`- From ${byId.get(e.part)?.label}: ${rate(e.rps)} req/s, ~${ms(e.latency)} per request, ${(e.ok * 100).toFixed(1)}% succeed.`);
-  }
-  for (const f of sim.findings) lines.push(`- ${f.level}: ${f.text}`);
-  lines.push("", `The full blueprint (every number and note) is the JSON in \`${file}\`; read it if you need more detail.`);
-  lines.push("", `Build every operation each part lists, with the names, inputs and outputs given, and follow its rules.`);
-  if (bp.wires.some((w) => retriesOf(w, kinds.get(w.kind)))) {
-    lines.push("", "A call that is retried can arrive twice. Make every operation behind a connection with retries safe to repeat (for example with an idempotency key), so doing it twice has the same effect as doing it once.");
-  }
-  lines.push("", `Keep every part that does not hold data stateless: anything that must outlive one request (sessions, carts, work in progress) goes in a part that holds data (a database, cache or queue), so any copy can answer and a restart loses nothing. Only a part marked as keeping state in its own memory keeps it there.`);
-  lines.push("", `When the code is written, update \`${file}\` in two ways and change nothing else in it:`);
-  lines.push(`1. Give each entry in "parts" a "code" field with the file or folder you wrote for it, relative to the blueprint's folder (for example "code": "services/orders-api").`);
-  lines.push(`2. Add a top-level "sandbox" object, so Workspace can start the system and measure each part: {"start": the one command that starts every part locally (for example "docker compose up --build"), "stop": a command that stops it when ending start is not enough (for example "docker compose down"; leave it out otherwise), "dir": the folder to run them in, relative to the blueprint's folder (leave it out for that folder), "ready": a localhost URL that answers once everything is up, "probes": {"<part id>": {"method": "GET" or "POST", "url": a localhost URL that exercises that part, through one of its operations where it has them, "body": the JSON request body, if it needs one}}}. Give a probe to every part that answers requests directly; leave out the ones only reached through another part (a database, a queue).`);
-  return lines.join("\n");
-}
