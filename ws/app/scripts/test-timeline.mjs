@@ -70,12 +70,28 @@ assert.equal(tl.frames.at(-1).ok, 1);
 assert.ok(said(tl, "1,500 of 6,000") && said(tl, "between 0:20 and 0:50"), tl.notes.map((n) => n.text).join("\n"));
 
 // Overload: calls time out, and retries pile more on.
-const over = (retries) => bp([part("users", "users"), part("api", "api", { capacity: 1000 }), part("db", "db", { capacity: 100 })], [wire("users", "api", "http"), wire("api", "db", "sql", { timeout: 2, ...(retries ? { retries } : {}) })]);
+const over = (retries, holds = 5000) => bp([part("users", "users"), part("api", "api", { capacity: 1000, holds }), part("db", "db", { capacity: 100 })], [wire("users", "api", "http"), wire("api", "db", "sql", { timeout: 2, ...(retries ? { retries } : {}) })]);
 const plain = play(over(0), run("spike"));
 const storm = play(over(3), run("spike"));
 assert.ok(max(storm, (f) => f.parts.db.load) > max(plain, (f) => f.parts.db.load) * 1.5, "retries add load");
 assert.ok(Math.min(...plain.frames.map((f) => f.ok)) < 0.5);
 assert.equal(plain.frames.at(-1).ok, 1);
+assert.ok(!said(plain, "Retry storm"));
+// The spike is over at 0:50, but retries alone keep the database full of calls no one waits for.
+assert.equal(storm.frames.at(-1).ok, 0);
+near(storm.frames.at(-1).parts.db.load, 200, "four tries of every call");
+assert.ok(storm.notes.some((n) => n.level === "error" && /^Retry storm at db from 0:2\d to the end \(2:00\)/.test(n.text)), storm.notes.map((n) => n.text).join("\n"));
+// A caller with the usual room is blocked first, which shields the database: it recovers.
+const shielded = play(over(3, 200), run("spike"));
+assert.equal(shielded.frames.at(-1).ok, 1);
+assert.ok(said(shielded, "api was blocked from 0:2") && said(shielded, "waiting on db"));
+
+// Blocked by a slow part, steadily: the same as the instant check, and no backlog without end.
+const behind = bp([part("users", "users"), part("web", "web"), part("api", "api"), part("slow", "external", { capacity: 500, latency: 6000, errorRate: 0 })], [wire("users", "web", "http"), wire("web", "api", "http"), wire("api", "slow", "http")]);
+tl = play(behind, run("steady", 1));
+near(tl.frames.at(-1).ok, simulate(behind).entries[0].ok, "success while blocked");
+near(tl.frames.at(-1).parts.web.utilization, simulate(behind).parts.web.utilization, "how full while blocked");
+assert.ok(tl.notes.some((n) => n.level === "error" && n.text.includes("web was blocked") && n.text.includes("waiting on slow")));
 
 // Loops, no traffic and nothing at all: finite numbers, no crash.
 finite(play(bp([part("users", "users"), part("a", "api"), part("b", "api")], [wire("users", "a", "http"), wire("a", "b", "http", { retries: 2 }), wire("b", "a", "http")]), run("spike", 50)));

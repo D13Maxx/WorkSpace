@@ -156,6 +156,7 @@ function drawing(bp: Blueprint, sim: SimResult): string[] {
     const numbers = [
       value(bp, p, "source") > 0 ? `starts ~${rate(value(bp, p, "source"))} requests/s` : "",
       value(bp, p, "capacity") > 0 ? `must handle ${rate(sim.parts[p.id]?.load ?? 0)} req/s (limit ${rate(value(bp, p, "capacity"))} per copy)` : "",
+      p.set.holds ? `holds at most ${p.set.holds} requests at once per copy, and turns others away at once` : "",
       value(bp, p, "latency") > 0 ? `about ${ms(value(bp, p, "latency"))} per request` : "",
     ].filter(Boolean);
     lines.push(`- **${p.label}** (id \`${p.id}\`; ${[facts[0], ...numbers, ...facts.slice(1)].join("; ")})${description ? ` — ${description}` : ""}`);

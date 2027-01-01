@@ -66,6 +66,7 @@ import {
   simulate,
   typeOf,
   upsert,
+  usualHolds,
   value,
   withLibrary,
   type Blueprint,
@@ -1496,6 +1497,14 @@ function Details({
             }
           />
         ))}
+        {value(bp, part, "capacity") > 0 && (
+          <NumberField
+            label="Holds at once, per copy (requests being worked on or waiting)"
+            value={part.set.holds}
+            fallback={usualHolds(bp, part)}
+            onChange={(n) => setPart(part.id, (p) => ({ ...p, set: { ...p.set, holds: n ? Math.max(1, Math.round(n)) : undefined } }))}
+          />
+        )}
         {!t.stateful && !(value(bp, part, "source") > 0) && (
           <label className="bp-check">
             <input

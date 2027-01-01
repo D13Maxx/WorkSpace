@@ -3,11 +3,13 @@
 //
 // Traffic is a flow, not separate requests, so the same drawing always gives
 // the same run. On steady traffic it settles where `simulate` says it does.
-// shortcut: averages only. A slow part does not tie up its caller, and work
-// whose caller gave up is not counted as wasted; step through single requests
-// if slowest-1% times are ever needed.
+// A part holds only so many requests. Those waiting on a slow part keep their
+// places, so it can block its callers; and it works through calls whose caller
+// has given up, as it is not told, so retries can keep it full.
+// shortcut: averages only; step through single requests if slowest-1% times
+// are ever needed.
 
-import { graph, heldBySender, ms, retriesOf, retryDelay, retryWait, timeoutOf, value, type Blueprint, type Finding } from "./model.ts";
+import { graph, heldBySender, holdsOf, ms, queueWait, rate, retriesOf, retryDelay, retryWait, timeoutOf, tryTime, value, type Blueprint, type Finding } from "./model.ts";
 
 export interface Scenario {
   kind: "steady" | "spike" | "growth" | "outage";
@@ -54,8 +56,8 @@ const STEP = 0.25;
 export const FROM = 20;
 export const UNTIL = 50;
 const FRAMES = 240;
-/** Waiting time grows without limit near 100% full; past this the backlog shows it. */
-const FULL = 0.95;
+/** Waiting time grows steeply near 100% full; past this the backlog shows it. */
+const FULL = 0.99;
 
 /** 65 as "1:05". */
 export const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
@@ -70,8 +72,9 @@ export function play(bp: Blueprint, s: Scenario): Timeline {
       id,
       name: p.label || id,
       source: value(bp, p, "source"),
-      // Per step; 0 for no limit.
-      room: value(bp, p, "capacity") * Math.max(1, value(bp, p, "replicas")) * STEP,
+      // Per step.
+      room: value(bp, p, "capacity") * Math.max(1, value(bp, p, "replicas")) * STEP || Infinity,
+      holds: holdsOf(bp, p),
       own: value(bp, p, "latency"),
       errorRate: value(bp, p, "errorRate"),
       fails: s.down.has(id),
@@ -101,6 +104,14 @@ export function play(bp: Blueprint, s: Scenario): Timeline {
   const waiting = new Float64Array(W);
   /** Share of this step's calls that got through to the part, before its own failures. */
   const through = new Float64Array(W).fill(1);
+  /** Requests being worked on in each part, or waiting there on another. */
+  const inside = new Float64Array(P);
+  /** How long each one stays once taken in, ms, as last worked out. */
+  const busy = new Float64Array(P);
+  /** Share of a part's arrivals that are calls sent again. */
+  const repeats = new Float64Array(P);
+  const blocked = new Uint8Array(P);
+  const waitsOn = new Int32Array(P).fill(-1);
   const load = new Float64Array(P);
   const served = new Float64Array(P);
   const full = new Float64Array(P);
@@ -123,6 +134,8 @@ export function play(bp: Blueprint, s: Scenario): Timeline {
   const peakAt = new Float64Array(P);
   const cleared = new Float64Array(P).fill(-1);
   const filled = new Float64Array(P).fill(-1);
+  const blockedFor = parts.map(() => ({ from: -1, to: 0, on: -1 }));
+  const storm = parts.map(() => ({ from: -1, to: 0, most: 0, again: 0, alone: 0 }));
   let came = 0;
   let failed = 0;
   let failFrom = -1;
@@ -144,16 +157,28 @@ export function play(bp: Blueprint, s: Scenario): Timeline {
       const down = isDown(i);
       let arriving = p.source * scale * STEP;
       let ready = arriving;
+      let again = 0;
+      let jobs = false;
       for (const w of p.into) {
         const wire = wires[w];
         arrived[w] = 0;
         for (const x of sent[w]) arrived[w] += x;
+        again += arrived[w] - sent[w][0] * (1 - repeats[wire.from]);
         arriving += arrived[w];
+        if (!wire.sync && waiting[w] + arrived[w] > 0) jobs = true;
         waiting[w] += arrived[w];
         // A queue that is down hands nothing out.
         if (!(wire.held && isDown(wire.from))) ready += waiting[w];
       }
-      const done = down ? 0 : p.room > 0 ? Math.min(ready, p.room) : ready;
+      repeats[i] = arriving > 0 ? again / arriving : 0;
+      // Places come free as the requests in them are answered.
+      const turns = busy[i] > 0 ? (STEP * 1000) / busy[i] : Infinity;
+      const places = p.holds === Infinity || turns === Infinity ? Infinity : p.holds * (1 + turns) - inside[i];
+      const done = down ? 0 : Math.max(0, Math.min(ready, p.room, places));
+      inside[i] = down || turns === Infinity ? 0 : (inside[i] + done) / (1 + turns);
+      /** What it can take per step while it stays this busy. */
+      const limit = Math.min(p.room, turns === Infinity ? Infinity : p.holds * turns);
+      blocked[i] = !down && ready - done > 1e-9 && places < p.room ? 1 : 0;
       const share = ready > 0 ? done / ready : 0;
       let left = 0;
       for (const w of p.into) {
@@ -167,23 +192,27 @@ export function play(bp: Blueprint, s: Scenario): Timeline {
         }
         left += waiting[w];
       }
-      // Those who wait for an answer give up at their timeout.
-      const clear = p.room > 0 ? (left / p.room) * STEP * 1000 : 0;
+      // Calls that find every place taken are turned away. Those that get one
+      // keep it until their turn, even if the caller gives up first.
+      const spots = Math.max(0, p.holds - inside[i]);
+      let calls = 0;
+      for (const w of p.into) if (wires[w].sync) calls += waiting[w];
+      const stay = calls > spots ? spots / calls : 1;
       for (const w of p.into) {
-        const wire = wires[w];
-        if (down || !wire.sync) continue;
-        let gone = 0;
-        if (clear > wire.timeout) {
-          gone = waiting[w] * (1 - wire.timeout / clear);
-          waiting[w] -= gone;
-        }
+        if (down || !wires[w].sync) continue;
+        const gone = waiting[w] * (1 - stay);
+        waiting[w] -= gone;
+        left -= gone;
         through[w] = arrived[w] > 0 ? Math.max(0, 1 - gone / arrived[w]) : 1;
       }
+      const clear = left > 1e-9 ? (left / limit) * STEP * 1000 : 0;
       load[i] = arriving;
       served[i] = done;
-      const use = p.room > 0 ? arriving / p.room : 0;
-      full[i] = p.room > 0 && left > 1e-9 && !down ? Math.max(1, use) : use;
-      latency[i] = p.own / (1 - Math.min(use, FULL)) + clear;
+      const use = arriving / p.room;
+      const over = !down && (left > 1e-9 || ready - done > 1e-9);
+      full[i] = over ? Math.max(1, arriving / limit) : Math.max(use, inside[i] / p.holds);
+      const line = down || p.room === Infinity ? 0 : queueWait(p.own, p.room / STEP, Math.min(use, FULL), jobs ? Infinity : spots);
+      latency[i] = p.own + Math.max(line, clear);
       for (const w of p.out) {
         const again = due[w];
         const row = sent[w];
@@ -201,17 +230,28 @@ export function play(bp: Blueprint, s: Scenario): Timeline {
     for (let i = P - 1; i >= 0; i--) {
       const p = parts[i];
       let good = isDown(i) ? 0 : 1 - p.errorRate;
-      let time = latency[i];
+      let time = 0;
+      let held = 0;
+      let longest = 0;
+      waitsOn[i] = -1;
       for (const w of p.out) {
         const wire = wires[w];
         if (!wire.sync) continue;
         // A loop back (a part not yet worked out this step) counts as nothing.
         const back = wire.to <= i;
         const answer = wire.network + (back ? 0 : total[wire.to]);
-        const one = back ? 1 : answer - (latency[wire.to] - parts[wire.to].own) > wire.timeout ? 0 : through[w] * ok[wire.to];
+        const one = back ? 1 : answer > wire.timeout ? 0 : through[w] * ok[wire.to];
         let tries = 1;
         for (let k = 1; k <= wire.retries; k++) tries += (1 - one) ** k;
-        time += wire.calls * (Math.min(answer, wire.timeout) * tries + retryDelay(one, wire.retries));
+        const between = retryDelay(one, wire.retries);
+        time += wire.calls * (Math.min(answer, wire.timeout) * tries + between);
+        // A call turned away is over at once, and frees its place.
+        const spent = wire.calls * (tryTime(answer, wire.network, back ? 1 : through[w], wire.timeout) * tries + between);
+        held += spent;
+        if (spent > longest) {
+          longest = spent;
+          waitsOn[i] = wire.to;
+        }
         good *= (1 - (1 - one) ** (wire.retries + 1)) ** wire.calls;
         const again = due[w];
         if (!again) continue;
@@ -219,7 +259,8 @@ export function play(bp: Blueprint, s: Scenario): Timeline {
         for (let k = 0; k < wire.retries; k++) again[((n + waitSteps[k]) % ring) * row.length + k + 1] += row[k] * (1 - one);
       }
       ok[i] = good;
-      total[i] = time;
+      busy[i] = p.own + held;
+      total[i] = latency[i] + time;
     }
 
     let arriving = 0;
@@ -240,6 +281,26 @@ export function play(bp: Blueprint, s: Scenario): Timeline {
         cleared[i] = -1;
       } else if (cleared[i] < 0 && peak[i] >= 1 && here < 1) cleared[i] = t + STEP;
       if (filled[i] < 0 && full[i] >= 1) filled[i] = t;
+      const until = Math.min(t + STEP, s.seconds);
+      const b = blockedFor[i];
+      if (blocked[i] && waitsOn[i] >= 0) {
+        if (b.from < 0) {
+          // The part at the end of the chain that the time really goes to.
+          let on = waitsOn[i];
+          for (let hops = 0; hops < P && waitsOn[on] >= 0 && latency[on] < total[on] / 2; hops++) on = waitsOn[on];
+          [b.from, b.on] = [t, on];
+        }
+        b.to = until;
+      }
+      // Over its limit, with at least a third of what arrives sent before.
+      const x = storm[i];
+      if (load[i] > p.room && repeats[i] >= 1 / 3) {
+        if (x.from < 0) x.from = t;
+        x.to = until;
+        if (load[i] > x.most) [x.most, x.again] = [load[i], load[i] * repeats[i]];
+        // What is new would fit by itself.
+        if (load[i] * (1 - repeats[i]) <= p.room) x.alone += STEP;
+      }
     }
     if (n === 0) usual = slow;
     if (slow > slowest) {
@@ -287,6 +348,20 @@ export function play(bp: Blueprint, s: Scenario): Timeline {
     if (cleared[i] >= 0) note("warning", `${top}, at ${clock(peakAt[i])}. They were cleared by ${clock(cleared[i])}, ${clock(cleared[i] - peakAt[i])} later.`, [p.id]);
     else note("error", peakAt[i] >= s.seconds - 1 ? `${top}, and the number was still growing at the end (${end}).` : `${top}, at ${clock(peakAt[i])}. ${count(inPart(i))} were still waiting at the end (${end}).`, [p.id]);
   }
+  const when = (from: number, to: number) => (to >= s.seconds ? `from ${clock(from)} to the end (${end})` : `from ${clock(from)} to ${clock(to)}`);
+  // Under a second is the moment it takes to settle.
+  parts.forEach((p, i) => {
+    const b = blockedFor[i];
+    if (b.to - b.from >= 1 && b.from >= 0) {
+      const on = parts[b.on];
+      note(b.to >= s.seconds ? "error" : "warning", `${p.name} was blocked ${when(b.from, b.to)}: all ${count(p.holds)} requests it can hold were waiting on ${on.name}, so it turned others away, even those that do not need ${on.name}.`, [p.id, on.id]);
+    }
+    const x = storm[i];
+    if (x.to - x.from >= 1 && x.from >= 0) {
+      const alone = x.alone >= 1 ? ` For ${clock(x.alone)} of that, the retries alone kept it over its limit.` : "";
+      note(x.to >= s.seconds ? "error" : "warning", `Retry storm at ${p.name} ${when(x.from, x.to)}: at its worst ${rate(x.most / STEP)}/s arrived against a limit of ${rate(p.room / STEP)}, and ${rate(x.again / STEP)} of them were calls sent again.${alone}`, [p.id]);
+    }
+  });
   const first = parts.map((_, i) => i).filter((i) => filled[i] >= 0).sort((a, b) => filled[a] - filled[b] || full[b] - full[a])[0];
   if (first !== undefined) note("info", `${parts[first].name} filled up first, at ${clock(filled[first])}.`, [parts[first].id]);
   if (slowest > 0) {

@@ -396,6 +396,11 @@ a bit like LTspice or Multisim but for software:
   builds from this), its load, its speed, its error rate and how many copies
   run. Tick **Keeps state in its own memory** for a service that holds
   sessions, carts or counters itself rather than in a cache or database.
+- **Holds at once:** how many requests one copy has room for, being worked on
+  or waiting. A request that waits for another part keeps its place, so a slow
+  part can fill up everything that calls it. Leave it empty for the usual: 200,
+  fewer for a service someone else runs, more for a part that works on many at
+  once.
 - **Retries and timeouts:** on a wire that waits for its answer, set how many
   times a failed call is tried again (up to 5; the first retry waits 1 s, each
   later one twice as long) and when to give up (30 s unless you say). Run counts
@@ -416,7 +421,10 @@ a bit like LTspice or Multisim but for software:
   minutes or 1 hour. Play it, or drag along the timeline: each wire shows its
   requests per second, and each part its load, latency, how full it is and how
   many requests wait in it. *In this run* says what failed, how large a backlog
-  grew, when it cleared and what filled up first. Work waits in a queue and
+  grew, when it cleared and what filled up first. It names a **retry storm**
+  (calls sent again keep a part over its limit, sometimes long after the spike
+  or outage) and a part that was **blocked** (every place in it taken by
+  requests waiting on a slower part). Work waits in a queue and
   survives the worker going down; sent straight to a part's own memory, it is
   lost with it.
 - **What the drawing has wrong**, whatever the scenario, is listed under *In the
@@ -424,7 +432,8 @@ a bit like LTspice or Multisim but for software:
   wait on themselves, parts nothing reaches, state kept in memory across
   several copies, where requests land on a copy that never saw it),
   **Scaling** (overloaded parts, workers that fall behind their queue, how many
-  copies they need, how far the load can grow) and **Deploy**
+  copies they need, how far the load can grow, parts a slow one would block, and
+  retries that could keep a part down) and **Deploy**
   (requests past a 30 s timeout, single points of failure, low success rates,
   state kept in memory that every restart loses). The fix it suggests for
   state is an external state store: the cache or database the part already

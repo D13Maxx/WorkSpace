@@ -126,7 +126,7 @@ export interface Part {
   /** What this one should do, in the user's words. */
   notes: string;
   /** This part's own numbers, over its type's. */
-  set: Partial<Record<Tunable, number>>;
+  set: Partial<Record<Tunable | "holds", number>>;
   /** Its settings, by key, over each setting's default. */
   values?: Record<string, string>;
   /** Where its code is (a file or folder, from the blueprint's folder), once built. */
@@ -447,7 +447,8 @@ export interface PartStats {
   load: number;
   /** Of those, how many it can take. */
   served: number;
-  /** Load against what all copies handle; 1 and over is overloaded. */
+  /** Load against what all copies handle, or have room for while they wait on
+   *  others; 1 and over is overloaded. */
   utilization: number;
   /** Time in this part alone, waiting included, ms. */
   latency: number;
@@ -540,19 +541,71 @@ export const retryDelay = (ok: number, retries: number) => {
   return t;
 };
 
-/** Steady-state flow: load through every part, then latency and success back up. */
-function flow(bp: Blueprint, scale: number, down: Set<string>) {
+/** How many requests one copy holds at once, being worked on or waiting, when
+ *  the user has not said. Past it, a call that waits for its answer is turned away. */
+export function usualHolds(bp: Blueprint, p: Part): number {
+  const capacity = value(bp, p, "capacity");
+  if (!(capacity > 0)) return Infinity;
+  // Those it works on at once at full speed, and as many again waiting. Your
+  // own servers commonly allow 200; someone else's turns you away sooner.
+  const busy = (capacity * value(bp, p, "latency")) / 1000;
+  return Math.ceil(Math.max(hostedBy(typeOf(bp, p)) ? 10 : 200, 2 * busy));
+}
+/** The same for all its copies together. */
+export const holdsOf = (bp: Blueprint, p: Part): number =>
+  (p.set.holds ? Math.max(1, p.set.holds) : usualHolds(bp, p)) * Math.max(1, value(bp, p, "replicas"));
+
+/** Average wait before a part starts on a request, ms, when it is `use` full
+ *  (1 is its limit of `perSecond`) and at most `spots` can wait. A part works on
+ *  several at once (its speed × its time per request), so one is soon free: a
+ *  queue for each request in turn would wait many times longer. */
+export function queueWait(own: number, perSecond: number, use: number, spots: number): number {
+  if (!(perSecond > 0) || use <= 0) return 0;
+  if (use >= 1 && spots === Infinity) return Infinity;
+  const atOnce = Math.max(1, (perSecond * own) / 1000);
+  // Mean length of a line with room for `spots` (M/M/1/K), which is half full at its limit.
+  const m = spots + 1;
+  const line = Math.abs(use - 1) < 1e-6 ? spots / 2 : use / (1 - use) - (spots === Infinity ? 0 : m / (use ** -m - 1));
+  // Sakasegawa's approximation for several served at once.
+  const shared = use < 1 ? use ** (Math.sqrt(2 * (atOnce + 1)) - 2) : 1;
+  // A part slower than its time per request explains (a rate limit) waits by its limit only once full.
+  const turn = 1000 / perSecond;
+  const each = Math.min(own / atOnce, turn);
+  return Math.max(0, line * shared * (use >= 1 ? turn : each + (turn - each) * Math.max(0, (use - 0.95) / 0.05)));
+}
+
+/** Average time one try takes, ms, when `through` of them are taken in: one
+ *  turned away is told at once, and no one waits past the timeout. */
+export const tryTime = (answer: number, network: number, through: number, timeout: number) =>
+  through * Math.min(answer, timeout) + (1 - through) * Math.min(network, timeout);
+
+/** Steady-state flow: load through every part, then latency and success back up.
+ *  Fewer `rounds` give a rough answer sooner. */
+function flow(bp: Blueprint, scale: number, down: Set<string>, rounds = 100) {
   const g = graph(bp);
-  const { order, out, into, kinds, byId } = g;
+  const { order, out, into, kinds } = g;
+  // Each part's numbers, looked up once: they are used many times over.
+  const nums = new Map(
+    bp.parts.map((p) => [
+      p.id,
+      {
+        source: value(bp, p, "source") * scale,
+        room: value(bp, p, "capacity") * Math.max(1, value(bp, p, "replicas")) || Infinity,
+        own: value(bp, p, "latency"),
+        errorRate: value(bp, p, "errorRate"),
+        holds: holdsOf(bp, p),
+      },
+    ]),
+  );
 
   // How often each part answers when nothing is overloaded or down: only its
-  // own random failures and those it waits on. That is what a retry can rescue.
+  // own random failures and those it waits on.
   const odds = new Map<string, number>();
   const oddsOf = (id: string): number => {
     const known = odds.get(id);
     if (known !== undefined) return known;
     odds.set(id, 1); // a loop back counts as nothing
-    let ok = 1 - value(bp, byId.get(id)!, "errorRate");
+    let ok = 1 - nums.get(id)!.errorRate;
     for (const w of out.get(id) ?? []) {
       const c = kinds.get(w.kind);
       if (c?.sync) ok *= withRetries(oddsOf(w.to), retriesOf(w, c)) ** w.calls;
@@ -560,71 +613,106 @@ function flow(bp: Blueprint, scale: number, down: Set<string>) {
     odds.set(id, ok);
     return ok;
   };
-
-  const stats: Record<string, PartStats> = {};
-  const wireLoad: Record<string, number> = {};
+  // What would arrive if no caller were blocked and no retry came from an
+  // overload: what each part must be sized for.
+  const demand: Record<string, number> = {};
+  const wanted: Record<string, number> = {};
   for (const id of order) {
-    const p = byId.get(id)!;
-    let load = value(bp, p, "source") * scale;
-    for (const w of into.get(id) ?? []) load += wireLoad[w.id] ?? 0;
-    const room = value(bp, p, "capacity") * Math.max(1, value(bp, p, "replicas"));
-    const served = down.has(id) ? 0 : room > 0 ? Math.min(load, room) : load;
-    const utilization = room > 0 ? load / room : 0;
-    const own = value(bp, p, "latency");
-    stats[id] = {
-      load,
-      served,
-      utilization,
-      // M/M/1 per copy: waiting grows as 1 / (1 - utilization).
-      latency: utilization >= 1 ? Infinity : own / (1 - utilization),
-      total: 0,
-      ok: 0,
-    };
-    for (const w of out.get(id) ?? []) wireLoad[w.id] = served * w.calls * tries(oddsOf(w.to), retriesOf(w, kinds.get(w.kind)));
+    const { source, room } = nums.get(id)!;
+    demand[id] = source;
+    for (const w of into.get(id) ?? []) demand[id] += wanted[w.id] ?? 0;
+    const served = down.has(id) ? 0 : Math.min(demand[id], room);
+    for (const w of out.get(id) ?? []) wanted[w.id] = served * w.calls * tries(oddsOf(w.to), retriesOf(w, kinds.get(w.kind)));
   }
 
-  // Latency and success, children first; a loop back counts as nothing.
-  const visiting = new Set<string>();
-  const done = new Set<string>();
-  const finish = (id: string) => {
-    if (done.has(id) || visiting.has(id)) return;
-    visiting.add(id);
-    const s = stats[id];
-    const p = byId.get(id)!;
-    let total = s.latency;
-    let ok = down.has(id) ? 0 : (1 - value(bp, p, "errorRate")) * (s.load > 0 ? s.served / s.load : 1);
-    for (const w of out.get(id) ?? []) {
-      const c = kinds.get(w.kind);
-      if (!c?.sync) continue;
-      finish(w.to);
-      if (!done.has(w.to)) continue;
-      let time = c.latency + stats[w.to].total;
-      let one = stats[w.to].ok;
-      if (w.timeout !== undefined && time > timeoutOf(w)) {
-        // An overloaded part answers some in time; a slow one, none.
-        if (Number.isFinite(time)) one = 0;
-        time = timeoutOf(w);
+  // Load depends on how calls end (retries) and on how long they take (a part
+  // full of waiting requests takes no more), and both depend on load: go round
+  // until they agree. Most drawings are settled after two or three.
+  /** Odds that one try over a wire succeeds. */
+  const one: Record<string, number> = {};
+  /** Time a request occupies each part once taken in, its calls included, ms. */
+  const busy: Record<string, number> = {};
+  const stats: Record<string, PartStats> = {};
+  const wireLoad: Record<string, number> = {};
+  /** The part each one waits on longest. */
+  const waitsOn: Record<string, string> = {};
+  for (let round = 0; round < rounds; round++) {
+    let moved = 0;
+    const settle = (now: Record<string, number>, key: string, to: number) => {
+      const was = now[key];
+      // Half steps if it has not settled by then, and smaller ones later, or it could jump between two states for ever.
+      const next = was === undefined || round < 6 ? to : was + (to - was) * Math.min(0.5, 10 / round);
+      moved = Math.max(moved, was === undefined ? (to === (now === one ? 1 : 0) ? 0 : 1) : Math.abs(next - was) / Math.max(1e-9, Math.abs(was), Math.abs(next)));
+      now[key] = next;
+    };
+    for (const id of order) {
+      const { source, room, own, holds } = nums.get(id)!;
+      let load = source;
+      let jobs = 0;
+      for (const w of into.get(id) ?? []) {
+        load += wireLoad[w.id] ?? 0;
+        if (!kinds.get(w.kind)?.sync) jobs += wireLoad[w.id] ?? 0;
       }
-      const retries = retriesOf(w, c);
-      if (retries) {
-        const free = oddsOf(w.to);
-        time = time * tries(free, retries) + retryDelay(free, retries);
-        one = free > 0 ? (one / free) * withRetries(free, retries) : 0;
-      }
-      total += w.calls * time;
-      ok *= one ** w.calls;
+      const limit = Math.min(room, busy[id] > 0 ? (holds * 1000) / busy[id] : Infinity);
+      const served = down.has(id) ? 0 : Math.min(load, limit);
+      // Calls are turned away when all its places are taken; jobs wait for as long as it takes.
+      const spots = jobs > 0 ? Infinity : Math.max(0, holds - (served * (busy[id] ?? own)) / 1000);
+      const wait = limit < room && load > limit ? (spots * 1000) / limit : queueWait(own, room === Infinity ? 0 : room, load / room, spots);
+      stats[id] = { load, served, utilization: load / limit, latency: own + wait, total: 0, ok: 0 };
+      for (const w of out.get(id) ?? []) wireLoad[w.id] = served * w.calls * tries(one[w.id] ?? 1, retriesOf(w, kinds.get(w.kind)));
     }
-    s.total = total;
-    s.ok = ok;
-    visiting.delete(id);
-    done.add(id);
-  };
-  for (const id of order) finish(id);
+
+    // Latency and success, children first; a loop back counts as nothing.
+    const visiting = new Set<string>();
+    const done = new Set<string>();
+    const finish = (id: string) => {
+      if (done.has(id) || visiting.has(id)) return;
+      visiting.add(id);
+      const s = stats[id];
+      const { own, errorRate } = nums.get(id)!;
+      let calls = 0;
+      let inside = 0;
+      let longest = 0;
+      let ok = down.has(id) ? 0 : (1 - errorRate) * (s.load > 0 ? s.served / s.load : 1);
+      for (const w of out.get(id) ?? []) {
+        const c = kinds.get(w.kind);
+        if (!c?.sync) continue;
+        finish(w.to);
+        if (!done.has(w.to)) continue;
+        const to = stats[w.to];
+        const answer = c.latency + to.total;
+        // Slow work nobody set a limit to is shown in full, as a finding of its
+        // own; a part too full to answer in time answers no one.
+        const capped = w.timeout !== undefined || to.served < to.load;
+        const late = capped && answer > timeoutOf(w);
+        settle(one, w.id, late ? 0 : to.ok);
+        const through = down.has(w.to) ? 0 : to.load > 0 ? to.served / to.load : 1;
+        const retries = retriesOf(w, c);
+        const spent = (each: number) => w.calls * (each * tries(one[w.id], retries) + retryDelay(one[w.id], retries));
+        // How long an answer takes; then how long a place is taken, where a call turned away is over at once.
+        calls += spent(capped ? Math.min(answer, timeoutOf(w)) : answer);
+        const held = spent(tryTime(answer, c.latency, through, timeoutOf(w)));
+        inside += held;
+        if (held > longest) {
+          longest = held;
+          waitsOn[id] = w.to;
+        }
+        ok *= withRetries(one[w.id], retries) ** w.calls;
+      }
+      settle(busy, id, own + inside);
+      s.total = s.latency + calls;
+      s.ok = ok;
+      visiting.delete(id);
+      done.add(id);
+    };
+    for (const id of order) finish(id);
+    if (round > 0 && moved < 1e-7) break;
+  }
 
   const entries: Entry[] = bp.parts
     .filter((p) => value(bp, p, "source") > 0)
     .map((p) => ({ part: p.id, rps: value(bp, p, "source") * scale, latency: stats[p.id].total, ok: stats[p.id].ok }));
-  return { ...g, stats, wireLoad, entries };
+  return { ...g, stats, wireLoad, entries, demand, wanted, busy, waitsOn };
 }
 
 /** What the sandbox measured for one part, through its probe. */
@@ -660,9 +748,54 @@ export function calibrate(bp: Blueprint, measured: Record<string, Measured>): Re
   return result;
 }
 
+/** A part that retries alone can overload once it slows down. */
+interface Storm {
+  id: string;
+  /** Requests per second once every call to it fails, each tried to the end. */
+  surge: number;
+  /** Most tries of one call. */
+  tries: number;
+  /** When full it answers too late for callers that then try again, so it
+   *  stays full after whatever slowed it down has passed. */
+  lasts: boolean;
+  /** The wires into it that retry. */
+  wires: string[];
+}
+
+/** Where retries could turn a passing slowdown into an overload. */
+function storms(bp: Blueprint, { order, into, kinds, byId, demand, stats }: ReturnType<typeof flow>, scale: number): Storm[] {
+  const found: Storm[] = [];
+  const surge: Record<string, number> = {};
+  const room = (id: string) => value(bp, byId.get(id)!, "capacity") * Math.max(1, value(bp, byId.get(id)!, "replicas")) || Infinity;
+  for (const id of order) {
+    const p = byId.get(id)!;
+    surge[id] = value(bp, p, "source") * scale;
+    /** What still comes when it is full and every try runs to its timeout. */
+    let kept = surge[id];
+    let late = false;
+    const again: Wire[] = [];
+    for (const w of into.get(id) ?? []) {
+      const c = kinds.get(w.kind);
+      const sent = Math.min(surge[w.from] ?? 0, room(w.from)) * w.calls;
+      const n = 1 + retriesOf(w, c);
+      surge[id] += sent * n;
+      // A caller whose places are all taken by waiting calls sends no more.
+      const each = n * timeoutOf(w) + retryDelay(0, n - 1);
+      kept += c?.sync ? Math.min(sent, (holdsOf(bp, byId.get(w.from)!) * 1000) / each) * n : sent;
+      if (n === 1) continue;
+      again.push(w);
+      if ((holdsOf(bp, p) * 1000) / room(id) + c!.latency > timeoutOf(w)) late = true;
+    }
+    if (!again.length || !(demand[id] <= room(id)) || surge[id] <= room(id) || stats[id].load === 0) continue;
+    found.push({ id, surge: surge[id], tries: 1 + Math.max(...again.map((w) => retriesOf(w, kinds.get(w.kind)))), lasts: late && kept > room(id), wires: again.map((w) => w.id) });
+  }
+  return found;
+}
+
 /** Run the blueprint at `scale` times its load, with the `down` parts failed. */
 export function simulate(bp: Blueprint, scale = 1, down: Set<string> = new Set()): SimResult {
-  const { stats, wireLoad, entries, wires, out, into, kinds, byId } = flow(bp, scale, down);
+  const now = flow(bp, scale, down);
+  const { stats, wireLoad, entries, wires, out, into, kinds, byId, demand, wanted, busy, waitsOn } = now;
   const findings: Finding[] = [];
   const name = (id: string) => byId.get(id)?.label || id;
   const add = (level: Finding["level"], area: Finding["area"], text: string, parts: string[], fix?: Fix) =>
@@ -824,8 +957,10 @@ export function simulate(bp: Blueprint, scale = 1, down: Set<string> = new Set()
     walk(entry);
     if (!flaky.size) return undefined;
     const apply = (b: Blueprint) => ({ ...b, wires: b.wires.map((w) => (flaky.has(w.id) ? { ...w, retries: 2 } : w)) });
-    const after = flow(apply(bp), scale, down).entries.find((e) => e.part === entry);
-    return after && after.ok >= 0.99 ? { label: "Retry 2 times", apply } : undefined;
+    const tried = apply(bp);
+    const next = flow(tried, scale, down);
+    const after = next.entries.find((e) => e.part === entry);
+    return after && after.ok >= 0.99 && !storms(tried, next, scale).some((x) => x.lasts) ? { label: "Retry 2 times", apply } : undefined;
   };
 
   // ---- scaling
@@ -833,30 +968,72 @@ export function simulate(bp: Blueprint, scale = 1, down: Set<string> = new Set()
   for (const p of bp.parts) {
     const s = stats[p.id];
     if (down.has(p.id) || s.utilization === 0) continue;
-    if (!worst || s.utilization > worst.u) worst = { id: p.id, u: s.utilization };
     const each = value(bp, p, "capacity");
     const copies = Math.max(1, value(bp, p, "replicas"));
+    const load = demand[p.id];
+    const use = load / (copies * each);
+    const fullest = Math.max(use, s.utilization);
+    if (!worst || fullest > worst.u) worst = { id: p.id, u: fullest };
+
+    // Its places all taken by requests that wait on another part, though it has speed to spare.
+    const holds = holdsOf(bp, p);
+    const inside = (s.load * busy[p.id]) / 1000;
+    // The part at the end of the chain that the time really goes to.
+    let on = waitsOn[p.id];
+    for (let hops = 0; hops < bp.parts.length && waitsOn[on] && stats[on].latency < stats[on].total / 2; hops++) on = waitsOn[on];
+    if (on && use <= 1 && inside >= holds * 0.7) {
+      let n = copies;
+      while (inside / ((holds / copies) * n) >= 0.7) n++;
+      // More copies send more on: no help if that is what is full.
+      const fix = copyable(p) ? runCopies([p.id], n, `Run ${n} copies`) : undefined;
+      const after = fix && flow(fix.apply(bp), scale, down);
+      const helps = after && after.stats[p.id].utilization < 0.8 && after.stats[on].utilization < 1 ? fix : undefined;
+      const long = `each request stays ${ms(busy[p.id])} in it, most of that waiting on ${name(on)}`;
+      if (inside > holds) {
+        add("error", "scale", `${name(p.id)} is blocked: ${long}. That is ${count(inside)} at once, and it holds ${count(holds)}${copies > 1 ? ` (${copies} × ${count(holds / copies)})` : ""}. The rest are turned away, even those that do not need ${name(on)}. Put that call behind a queue, give up on it sooner, or run more copies.`, [p.id, on], helps);
+      } else {
+        add("warning", "scale", `${name(p.id)} is close to blocked: ${long}. That is ${count(inside)} at once, and it holds ${count(holds)}. If ${name(on)} gets slower, ${name(p.id)} stops answering too.`, [p.id, on], helps);
+      }
+    }
+
     // Enough to end under 70% full, so there is room for a spike.
     let enough = copies;
-    while (s.load / (enough * each) >= 0.7) enough++;
+    while (load / (enough * each) >= 0.7) enough++;
     const more = copyable(p) ? runCopies([p.id], enough, `Run ${enough} copies`) : undefined;
     // Exactly full still keeps up.
-    if (s.utilization > 1) {
+    if (use > 1) {
       const need = hostedBy(typeOf(bp, p))
         ? "Ask its provider for a higher limit, send it less, or put the work behind a queue."
         : `It needs ${enough} copies, or less traffic sent its way.`;
       const jobs = (into.get(p.id) ?? []).filter((w) => !kinds.get(w.kind)?.sync);
-      if (jobs.length && jobs.reduce((sum, w) => sum + wireLoad[w.id], 0) > s.load * 0.999) {
+      if (jobs.length && jobs.reduce((sum, w) => sum + wanted[w.id], 0) > load * 0.999) {
         // Nothing waits for an answer, so nothing is turned away: the work piles up.
         const holders = [...new Set(jobs.filter((w) => heldBySender(bp, w)).map((w) => name(w.from)))];
         const where = holders.length ? `in ${holders.join(" and ")}` : "in its own memory, which runs out";
-        add("error", "scale", `${name(p.id)} falls behind by ${rate(s.load - each * copies)} jobs/s and never catches up: ${rate(s.load)} jobs/s arrive against a limit of ${rate(each * copies)} (${copies} × ${rate(each)}), and the rest pile up ${where}. ${need}`, [p.id], more);
+        add("error", "scale", `${name(p.id)} falls behind by ${rate(load - each * copies)} jobs/s and never catches up: ${rate(load)} jobs/s arrive against a limit of ${rate(each * copies)} (${copies} × ${rate(each)}), and the rest pile up ${where}. ${need}`, [p.id], more);
       } else {
-        add("error", "scale", `${name(p.id)} is overloaded: ${rate(s.load)} req/s against a limit of ${rate(each * copies)} (${copies} × ${rate(each)}). Requests are dropped. ${need}`, [p.id], more);
+        add("error", "scale", `${name(p.id)} is overloaded: ${rate(load)} req/s against a limit of ${rate(each * copies)} (${copies} × ${rate(each)}). Requests are dropped. ${need}`, [p.id], more);
       }
-    } else if (s.utilization >= 0.7) {
-      add("warning", "scale", `${name(p.id)} runs at ${Math.round(s.utilization * 100)}% of its limit: little room for a spike.`, [p.id], more);
+    } else if (use >= 0.7) {
+      add("warning", "scale", `${name(p.id)} runs at ${Math.round(use * 100)}% of its limit: little room for a spike.`, [p.id], more);
     }
+  }
+  for (const x of storms(bp, now, scale)) {
+    const limit = value(bp, byId.get(x.id)!, "capacity") * Math.max(1, value(bp, byId.get(x.id)!, "replicas"));
+    const text = `each call is sent up to ${x.tries} times, so ${rate(demand[x.id])} req/s can become ${rate(x.surge)} against a limit of ${rate(limit)}`;
+    if (!x.lasts) {
+      add("info", "scale", `If ${name(x.id)} fails for a while, retries pile on as it comes back: ${text}. It recovers, but more slowly.`, [x.id]);
+      continue;
+    }
+    // The most tries that do not keep it down.
+    const withTries = (n: number) => (b: Blueprint) => ({ ...b, wires: b.wires.map((w) => (x.wires.includes(w.id) ? { ...w, retries: Math.min(w.retries ?? 0, n) || undefined } : w)) });
+    let n = x.tries - 2;
+    while (n > 0) {
+      const next = withTries(n)(bp);
+      if (!storms(next, flow(next, scale, down), scale).some((y) => y.id === x.id && y.lasts)) break;
+      n--;
+    }
+    add("warning", "scale", `Retries can keep ${name(x.id)} down: once it slows down, ${text}. By then it answers too late for callers that have given up, so it works for no one and stays full after the trouble has passed. Retry less, or give it more room.`, [x.id], { label: n ? `Retry ${n === 1 ? "once" : `${n} times`}` : "Do not retry", apply: withTries(n) });
   }
   // Before anything saturates, every part's load grows in step with the
   // traffic, so the first part to fill up sets how far the load can grow.
@@ -887,7 +1064,7 @@ export function simulate(bp: Blueprint, scale = 1, down: Set<string> = new Set()
       }
       continue;
     }
-    const lost = base > 0 ? 1 - traffic(flow(bp, scale, new Set([...down, p.id])).entries) / base : 0;
+    const lost = base > 0 ? 1 - traffic(flow(bp, scale, new Set([...down, p.id]), 15).entries) / base : 0;
     if (lost < 0.5) continue;
     if (hostedBy(typeOf(bp, p))) {
       add("warning", "deploy", `${name(p.id)} is run by someone else: if it goes down, ${Math.round(lost * 100)}% of requests fail. Add a fallback, or queue the work and do it later.`, [p.id]);
@@ -909,6 +1086,7 @@ export function simulate(bp: Blueprint, scale = 1, down: Set<string> = new Set()
   return { parts: stats, wires: wireLoad, entries, findings, headroom };
 }
 
+const count = (n: number) => Math.round(n).toLocaleString("en-US");
 export const rate = (n: number) => (n >= 100 ? Math.round(n).toString() : n >= 1 ? n.toFixed(1) : n.toFixed(2));
 export const ms = (n: number) =>
   !Number.isFinite(n) ? "forever (overloaded)" : n >= 1000 ? `${(n / 1000).toFixed(1)} s` : `${Math.round(n)} ms`;
