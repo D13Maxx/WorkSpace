@@ -156,6 +156,7 @@ function drawing(bp: Blueprint, sim: SimResult): string[] {
     const numbers = [
       value(bp, p, "source") > 0 ? `starts ~${rate(value(bp, p, "source"))} requests/s` : "",
       value(bp, p, "capacity") > 0 ? `must handle ${rate(sim.parts[p.id]?.load ?? 0)} req/s (limit ${rate(value(bp, p, "capacity"))} per copy)` : "",
+      p.set.holds ? `holds at most ${p.set.holds} requests at once per copy, and turns others away at once` : "",
       value(bp, p, "latency") > 0 ? `about ${ms(value(bp, p, "latency"))} per request` : "",
     ].filter(Boolean);
     lines.push(`- **${p.label}** (id \`${p.id}\`; ${[facts[0], ...numbers, ...facts.slice(1)].join("; ")})${description ? ` — ${description}` : ""}`);
@@ -186,6 +187,7 @@ function rules(bp: Blueprint, file: string): string[] {
   if (bp.wires.some((w) => retriesOf(w, kinds.get(w.kind)))) {
     lines.push("", "A call that is retried can arrive twice. Make every operation behind a connection with retries safe to repeat (for example with an idempotency key), so doing it twice has the same effect as doing it once.");
   }
+  lines.push("", "Build what is drawn with the real thing: where a part is a database, cache, queue, file store or outside service, the code and config you write for it use the product the blueprint or the stack wanted names, or a widely used one if neither does. Never put a simpler stand-in in the system itself (SQLite for a database server, memory for a cache or queue, a made-up payment or email service), even when the real one is missing on this computer: a fake belongs in test code only. Read keys and addresses from the environment, list them in the README, and when one is missing stop with an error that names it.");
   lines.push("", "Try it out with what is on this computer. Do not download or install servers or other programs for it (Docker, a database): where one is missing, run the tests that work without it, and say in the README and your summary what was not run. Stop every program you start. After your last edit, run all the tests once more.");
   lines.push("", "Keep every part that does not hold data stateless: anything that must outlive one request (sessions, carts, work in progress) goes in a part that holds data (a database, cache or queue), so any copy can answer and a restart loses nothing. Only a part marked as keeping state in its own memory keeps it there.");
   return lines;

@@ -22,6 +22,7 @@ assert.ok(!/"(built|handed)"/.test(blueprintText(shop)));
 const asked = { ...shop, handed: { id: "b1", ...snapshot(shop) } };
 const request = buildPrompt(asked, "shop.blueprint", "", simulate(asked));
 assert.ok(request.includes("Do not download or install servers") && request.includes("Stop every program you start"));
+assert.ok(request.includes("Never put a simpler stand-in in the system itself"));
 assert.ok(request.includes('"done": "b1"') && request.includes("in three ways"));
 assert.ok(buildPrompt(shop, "s", "", simulate(shop)).includes("in two ways"));
 assert.equal(changesOf(read(asked)), null);

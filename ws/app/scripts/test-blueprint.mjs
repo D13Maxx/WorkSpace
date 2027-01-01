@@ -1,7 +1,7 @@
 // Checks the blueprint simulator: `node scripts/test-blueprint.mjs`.
 import assert from "node:assert/strict";
 import { buildPrompt } from "../src/blueprint/handoff.ts";
-import { blueprintText, byCategory, calibrate, emptyBlueprint, forSave, matches, mostUsed, normaliseSandbox, parseBlueprint, parseLibrary, readableId, simulate, upsert, withLibrary } from "../src/blueprint/model.ts";
+import { blueprintText, byCategory, calibrate, emptyBlueprint, forSave, matches, mostUsed, normaliseSandbox, parseBlueprint, parseLibrary, queueWait, readableId, simulate, upsert, withLibrary } from "../src/blueprint/model.ts";
 
 const part = (id, type, set = {}) => ({ id, type, label: id, x: 0, y: 0, notes: "", set });
 const wire = (from, to, kind, calls = 1) => ({ id: `${from}-${to}`, from, to, kind, calls, notes: "" });
@@ -21,9 +21,8 @@ assert.equal(sim.findings.filter((f) => f.level === "error").length, 0);
 // API (200/s) fills before the DB (800/s): 4× headroom.
 assert.equal(sim.headroom.part, "api");
 assert.ok(Math.abs(sim.headroom.scale - 4) < 1e-9);
-// Latency: users 0 + http 5 + api 25/(1-0.25) + 2 × (sql 1 + db 4/(1-0.125)).
-const expected = 5 + 25 / 0.75 + 2 * (1 + 4 / 0.875);
-assert.ok(Math.abs(sim.entries[0].latency - expected) < 1e-9);
+// Latency: users 0 + http 5 + api 25 + 2 × (sql 1 + db 4), and next to no waiting this far from full.
+assert.ok(sim.entries[0].latency >= 40 && sim.entries[0].latency < 42, `${sim.entries[0].latency} ms`);
 // One copy each of the API and the DB carries everything.
 assert.ok(has(sim, "deploy", "api and db are single points of failure"));
 
@@ -262,6 +261,65 @@ assert.ok(has(sim, "deploy", "pay is run by someone else"));
 assert.ok(!sim.findings.some((f) => f.parts.includes("pay") && /cop(y|ies)/.test(f.text)));
 // Retries are not offered when what fails is overloaded.
 assert.ok(!simulate(shop, 10).findings.some((f) => f.fix?.label.startsWith("Retry")));
+
+// ---- waiting: against the exact answer for several served at once (Erlang C)
+const exactWait = (n, use, own) => {
+  let busy = 1;
+  for (let k = 1; k <= n; k++) busy = (use * n * busy) / (k + use * n * busy);
+  return ((busy / (1 - use + use * busy)) * own) / (n * (1 - use));
+};
+for (const [n, own] of [[1, 20], [5, 25], [15, 3000], [40, 100]]) {
+  for (const use of [0.5, 0.8, 0.9]) {
+    const wait = queueWait(own, (n * 1000) / own, use, Infinity);
+    assert.ok(Math.abs(wait - exactWait(n, use, own)) < own * 0.05, `${n} at once, ${use * 100}% full: ${wait}, expected ${exactWait(n, use, own)}`);
+  }
+}
+// It only grows with the load, ends where the places do, and never stops for a job.
+for (let u = 0.01, was = 0; u < 3; u += 0.01) {
+  const now = queueWait(25, 200, u, 195);
+  assert.ok(now >= was && now <= 195 * 5, `at ${u}: ${now} after ${was}`);
+  was = now;
+}
+assert.equal(queueWait(25, 200, 1.1, Infinity), Infinity);
+
+// ---- blocked: a slow part takes all the places of what waits on it
+const slowBehind = (more = {}, set = {}) => ({
+  ...emptyBlueprint("slow"),
+  parts: [part("users", "users", { source: 50 }), part("web", "web"), part("api", "api", set), part("slow", "external", { capacity: 500, latency: 6000, errorRate: 0 })],
+  wires: [wire("users", "web", "http"), wire("web", "api", "http"), { ...wire("api", "slow", "http"), ...more }],
+});
+sim = simulate(slowBehind());
+// It holds 200 for 6 s each: 33 a second, of 50.
+assert.ok(Math.abs(sim.entries[0].ok - 200 / 6.045 / 50) < 0.001, `${sim.entries[0].ok}`);
+// The slow one is named, not the next in line.
+assert.ok(has(sim, "scale", "web is blocked: each request stays 6.0 s in it, most of that waiting on slow"));
+assert.ok(!sim.findings.some((f) => f.text.includes("slow is overloaded")));
+assert.ok(!simulate(slowBehind({ kind: "message" })).findings.some((f) => f.text.includes("blocked")));
+const roomy = (copies) => ({ ...slowBehind(), parts: slowBehind().parts.map((p) => (p.id === "slow" ? p : { ...p, set: { ...p.set, replicas: p.id === "users" ? 1 : copies } })) });
+assert.equal(simulate(roomy(3)).entries[0].ok, 1);
+// One service alone: more copies answer it, and the setting does too.
+const alone = { ...slowBehind(), parts: slowBehind().parts.filter((p) => p.id !== "web"), wires: [wire("users", "api", "http"), wire("api", "slow", "http")] };
+assert.equal(simulate(fix(alone, 1, "Run 3 copies")).entries[0].ok, 1);
+const holding = (holds) => ({ ...alone, parts: alone.parts.map((p) => (p.id === "api" ? { ...p, set: { holds } } : p)) });
+assert.equal(simulate(holding(1000)).entries[0].ok, 1);
+assert.equal(parseBlueprint(blueprintText(holding(1000)), "x").parts[1].set.holds, 1000);
+assert.ok(buildPrompt(holding(1000), "x", "", simulate(holding(1000))).includes("holds at most 1000 requests at once"));
+assert.ok(!buildPrompt(alone, "x", "", simulate(alone)).includes("at once per copy"));
+
+// ---- retry storms: fine now, but a slowdown would not pass
+const stormy = (retries) => ({
+  ...emptyBlueprint("storm"),
+  parts: [part("users", "users"), part("api", "api", { holds: 5000 }), part("db", "db", { capacity: 100 })],
+  wires: [wire("users", "api", "http"), { ...wire("api", "db", "sql"), timeout: 2, ...(retries ? { retries } : {}) }],
+});
+sim = simulate(stormy(3));
+assert.equal(sim.entries[0].ok, 1);
+assert.ok(has(sim, "scale", "Retries can keep db down: once it slows down, each call is sent up to 4 times, so 50.0 req/s can become 200 against a limit of 100"));
+assert.equal(fix(stormy(3), 1, "Retry once").wires[1].retries, 1);
+assert.ok(!simulate(stormy(0)).findings.some((f) => /retries/i.test(f.text)));
+// With time to answer a full queue, it recovers by itself: said, but no warning.
+const patient = { ...stormy(3), wires: stormy(3).wires.map((w) => ({ ...w, timeout: undefined })) };
+assert.ok(simulate(patient).findings.some((f) => f.level === "info" && f.text.includes("It recovers, but more slowly")));
 
 // The agent is told, and told that a retry must be safe.
 const retryPrompt = buildPrompt(pay({ retries: 2, timeout: 5 }), "p.blueprint", "", simulate(pay({ retries: 2, timeout: 5 })));
