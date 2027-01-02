@@ -238,6 +238,14 @@ export function McpSection() {
     load().catch((e) => setMessage({ ok: false, text: String(e) }));
   }, []);
 
+  // Servers start in the background, each in its own time.
+  const starting = !!status?.servers.some((s) => s.starting);
+  useEffect(() => {
+    if (!starting) return;
+    const timer = setInterval(() => void load().catch(() => {}), 1000);
+    return () => clearInterval(timer);
+  }, [starting]);
+
   /** Change mcp.json, then restart the servers so the change is live. */
   const change = async (step: () => Promise<unknown>, done: string) => {
     setBusy("Saving and restarting the tool servers…");
@@ -263,6 +271,7 @@ export function McpSection() {
   const state = (id: string) => {
     const s = byId.get(id);
     if (!s) return <span className="muted">not started</span>;
+    if (s.starting) return <span className="muted">starting…</span>;
     if (s.error) return <span className="failure">{s.error}</span>;
     return <span className="ok">{s.tools} tools</span>;
   };

@@ -22,6 +22,7 @@ use ws_context::{
     BackendError, BackendEvent, ProviderKind, ProviderOpaque, StopReason, UsageDetails,
 };
 
+use super::encode::NO_ID;
 use crate::sse::SseEvent;
 use crate::usage::take;
 
@@ -29,7 +30,8 @@ use crate::usage::take;
 /// rather than producing one part per chunk.
 #[derive(Debug, PartialEq)]
 enum Slot {
-    /// A part carrying a signature: preserved exactly, never merged into.
+    /// A function call, or a part carrying a signature: preserved exactly,
+    /// never merged into.
     Verbatim,
     Text,
     Thought,
@@ -44,6 +46,8 @@ pub struct GeminiDecoder {
     /// What each accumulated part is, parallel to `parts`.
     slots: Vec<Slot>,
     opaque_position: u32,
+    /// How many functions the model has called.
+    calls: u32,
     input_tokens: u32,
     output_tokens: u32,
     details: UsageDetails,
@@ -61,6 +65,7 @@ impl GeminiDecoder {
             parts: Vec::new(),
             slots: Vec::new(),
             opaque_position: 0,
+            calls: 0,
             input_tokens: 0,
             output_tokens: 0,
             details: UsageDetails::default(),
@@ -164,7 +169,23 @@ impl GeminiDecoder {
             .pointer("/candidates/0/finishReason")
             .and_then(Value::as_str)
         {
+            // A call it got wrong, or that we did: said, not passed off as an
+            // answer that happens to be empty.
+            if reason.contains("FUNCTION_CALL")
+                || reason.contains("TOOL_CALL")
+                || reason == "MISSING_THOUGHT_SIGNATURE"
+            {
+                self.done = true;
+                let detail = value
+                    .pointer("/candidates/0/finishMessage")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                out.push(self.protocol_error(format!("the reply ended with {reason}. {detail}")));
+                return out;
+            }
             self.stop_reason = Some(match reason {
+                // Said of a reply that calls functions, too.
+                "STOP" if self.calls > 0 => StopReason::ToolUse,
                 "STOP" => StopReason::EndTurn,
                 "MAX_TOKENS" => StopReason::MaxTokens,
                 other => StopReason::Other(other.to_owned()),
@@ -200,6 +221,20 @@ impl GeminiDecoder {
 
         let mut out = Vec::new();
 
+        let call = part.get("functionCall");
+        if let Some(call) = call {
+            self.started = true;
+            let text = |name: &str| call.get(name).and_then(Value::as_str);
+            out.push(BackendEvent::ToolCallDelta {
+                call_id: text("id")
+                    .filter(|id| !id.is_empty())
+                    .map_or_else(|| format!("{NO_ID}{}", self.calls), str::to_owned),
+                name: Some(text("name").unwrap_or_default().to_owned()),
+                args_delta: call.get("args").map_or("{}".to_owned(), Value::to_string),
+            });
+            self.calls += 1;
+        }
+
         // A signature makes the part replayable, whatever kind of part it is.
         // It is kept byte-for-byte and never merged with a neighbour.
         if let Some(_sig) = signature {
@@ -226,6 +261,12 @@ impl GeminiDecoder {
                     BackendEvent::TextDelta(text.to_owned())
                 });
             }
+            return out;
+        }
+
+        if call.is_some() {
+            self.parts.push(part.clone());
+            self.slots.push(Slot::Verbatim);
             return out;
         }
 

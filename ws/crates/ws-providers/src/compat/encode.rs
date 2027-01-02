@@ -9,6 +9,8 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use ws_context::{BackendRequest, Part, RenderedMessage, Role};
 
+use crate::result_text;
+
 fn role_str(role: Role) -> &'static str {
     match role {
         Role::Assistant => "assistant",
@@ -23,20 +25,6 @@ fn role_str(role: Role) -> &'static str {
 /// and reject the array form outright.
 fn needs_array_content(msg: &RenderedMessage) -> bool {
     msg.parts.iter().any(|p| matches!(p, Part::Image { .. }))
-}
-
-/// A tool result as Chat Completions takes it: plain text, an error marked.
-fn result_text(content: &[Part], is_error: bool) -> String {
-    let body = content
-        .iter()
-        .filter_map(Part::as_text)
-        .collect::<Vec<_>>()
-        .join("\n");
-    if is_error {
-        format!("Error: {body}")
-    } else {
-        body
-    }
 }
 
 /// One stored message as Chat Completions messages: its tool results first

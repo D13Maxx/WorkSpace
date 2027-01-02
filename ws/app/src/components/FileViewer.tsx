@@ -51,33 +51,41 @@ export function extOf(path: string): string {
   return m ? m[1].toLowerCase() : "";
 }
 
-/** Unsaved text by file, kept when the user opens another file and comes back. */
-// shortcut: lost when the app closes, upgrade to a warn-on-close if that bites.
-// `base` is the file as it was on disk under the draft, so saving it later can
-// tell whether someone else changed the file meanwhile.
-const drafts = new Map<string, { doc: string; base: string | null }>();
+/** `base` is the file as it was on disk under the draft, so saving it later can
+ *  tell whether someone else changed the file meanwhile. */
+interface Draft {
+  doc: string;
+  base: string | null;
+}
+/** Unsaved text by file, kept when the user opens another file and comes back.
+ *  Lost when the app closes, so App asks first (unsavedFiles). */
+const drafts = new Map<string, Draft>();
 
 /** After `from` (a file or folder) in `root` became `to`, keep its drafts. */
 export function moveDrafts(root: string, from: string, to: string | null) {
-  for (const [key, draft] of [...drafts]) {
+  for (const key of new Set([...edited.keys(), ...drafts.keys()])) {
     const [r, path] = key.split("\n");
     if (r !== root || (path !== from && !path.startsWith(`${from}/`))) continue;
+    // What an open editor holds is newer than the draft it started from.
+    const draft = edited.get(key)?.() ?? drafts.get(key);
+    edited.delete(key);
     drafts.delete(key);
-    if (to !== null) drafts.set(`${root}\n${to}${path.slice(from.length)}`, draft);
-  }
-  for (const key of [...edited]) {
-    const [r, path] = key.split("\n");
-    if (r === root && (path === from || path.startsWith(`${from}/`))) edited.delete(key);
+    if (to !== null && draft) drafts.set(`${root}\n${to}${path.slice(from.length)}`, draft);
   }
 }
 
-/** Files being edited with unsaved changes right now; `drafts` only fills when an editor closes. */
-const edited = new Set<string>();
+/** Files being edited with unsaved changes right now, and their text while the editor is open; `drafts` only fills when it closes. */
+const edited = new Map<string, () => Draft | null>();
 
 /** Whether `path` has unsaved text, shown or kept aside, for a tab's dot. */
 export function hasDraft(root: string, path: string): boolean {
   const key = `${root}\n${path}`;
   return edited.has(key) || drafts.has(key);
+}
+
+/** The paths with unsaved text, in tabs or kept from closed ones, for App to ask about before it closes. */
+export function unsavedFiles(): string[] {
+  return [...new Set([...edited.keys(), ...drafts.keys()])].map((key) => key.split("\n")[1]);
 }
 
 interface Props {
@@ -166,7 +174,7 @@ function TextFile({ project, path, version, onClose, onRun, onDebug, ext, line, 
   const dirtyRef = useRef(dirty);
   dirtyRef.current = dirty;
   useEffect(() => {
-    if (dirty) edited.add(key);
+    if (dirty) edited.set(key, () => viewRef.current && { doc: viewRef.current.state.sliceDoc(), base: base.current });
     else edited.delete(key);
     onDirtyChange?.();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -341,7 +349,8 @@ function TextFile({ project, path, version, onClose, onRun, onDebug, ext, line, 
             lineKey={lineKey}
             extensions={extensions}
             onDispose={(doc) => {
-              if (dirtyRef.current) drafts.set(key, { doc, base: base.current });
+              // Not once moveDrafts took it: the file was renamed or deleted.
+              if (dirtyRef.current && edited.has(key)) drafts.set(key, { doc, base: base.current });
             }}
           />
           {md && preview && <MarkdownPreview text={live} />}

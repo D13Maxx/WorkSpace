@@ -11,6 +11,8 @@ file is a raw `text/event-stream` body.
   carries a **truncated** `encrypted_content`; only
   `response.output_item.done` has the whole thing. A decoder that reads the
   `added` event stores a blob the API later rejects.
+- `tool_calls.sse` — two function calls after a reasoning item. Each is whole
+  on its `response.output_item.done`, which is where the decoder reads it.
 - `incomplete_max_tokens.sse` — generation stopped at the output cap.
 - `error_mid_stream.sse` — a rate-limit error after text has streamed. Not
   retryable, because retrying would duplicate the text.

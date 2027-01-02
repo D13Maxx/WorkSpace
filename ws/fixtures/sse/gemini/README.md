@@ -13,5 +13,8 @@ has no named SSE event types: every `data:` line is a whole
   signature" as "is thinking" would mislabel the text as reasoning and hide it
   from the user; ignoring signatures on non-thought parts would drop it from
   replay.
+- `function_calls.sse` — two calls side by side. Only the first carries a
+  `thoughtSignature`, and Gemini 3 refuses the next request without it. The
+  reply ends with `STOP`, as one without calls does.
 - `max_tokens.sse` — generation stopped at the output cap.
 - `error_mid_stream.sse` — a quota error after text has streamed.

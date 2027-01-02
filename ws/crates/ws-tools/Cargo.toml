@@ -20,6 +20,12 @@ tokio = { workspace = true, features = ["io-util", "process", "rt", "time"] }
 trash = "5.2.9"
 regex = "1.13.1"
 similar.workspace = true
+# Ends a command with everything it started: a job on Windows, a process group elsewhere.
+process-wrap = { version = "10.0.1", default-features = false, features = ["tokio1", "job-object", "process-group", "creation-flags"] }
+
+[target.'cfg(windows)'.dependencies]
+# Only process-wrap's type for CREATE_NO_WINDOW.
+windows = { version = "0.62.2", features = ["Win32_System_Threading"] }
 
 [dev-dependencies]
 tempfile.workspace = true

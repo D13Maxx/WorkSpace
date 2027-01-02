@@ -7,13 +7,30 @@
 
 use base64::Engine as _;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use ws_context::{BackendRequest, Part, RenderedMessage, Role, ThinkingMode};
+
+use crate::result_text;
+
+/// Starts the id the decoder makes up for a call that came without one, which
+/// Gemini 2.5 does: its results are paired by name and order instead.
+pub(super) const NO_ID: &str = "no-id-";
+
+/// What Google documents for a call whose signature is not to be had: its
+/// history was summarised, or another provider's model made it.
+const NO_SIGNATURE: &str = "skip_thought_signature_validator";
+
+/// Gemini 2.5 takes a thinking budget, and can do without signatures; later
+/// ones take a level, and refuse a call that has none.
+fn is_2_5(model_id: &str) -> bool {
+    model_id.contains("gemini-2.5")
+}
 
 fn role_str(role: Role) -> &'static str {
     match role {
         Role::Assistant => "model",
         // Gemini has no system role inside `contents`; the system prompt is a
-        // top-level field. Tool results ride as user content until M2.
+        // top-level field. Tool results ride as user content.
         Role::User | Role::System | Role::Tool => "user",
     }
 }
@@ -46,11 +63,92 @@ fn encode_part(part: &Part, req: &BackendRequest) -> Option<Value> {
             "text": format!("[File \"{name}\" is not readable by this model]")
         })),
 
+        // See `encode_parts`.
         Part::ToolCall { .. } | Part::ToolResult { .. } => None,
     }
 }
 
-fn encode_message(msg: &RenderedMessage, req: &BackendRequest) -> Option<Value> {
+/// A message's parts, with its calls and results. `names` is what each call so
+/// far was to, which a result has to say.
+fn encode_parts<'a>(
+    msg: &'a RenderedMessage,
+    req: &BackendRequest,
+    names: &mut HashMap<&'a str, &'a str>,
+) -> Vec<Value> {
+    let id = |call_id: &str| (!call_id.starts_with(NO_ID)).then(|| json!(call_id));
+    // A signed call was kept whole as well. It goes back once, in its place.
+    let is_call = |p: &Value| p.get("functionCall").is_some();
+    let mut signed: Vec<&Value> = msg
+        .parts
+        .iter()
+        .filter_map(|p| match p {
+            Part::Opaque(o) => Some(&o.payload).filter(|p| is_call(p)),
+            _ => None,
+        })
+        .collect();
+    let mut calls = 0;
+    let mut out = Vec::new();
+    for part in &msg.parts {
+        match part {
+            Part::Opaque(o) if is_call(&o.payload) => {}
+            Part::ToolCall {
+                call_id,
+                name,
+                args_json,
+            } => {
+                names.insert(call_id, name);
+                let args: Value = serde_json::from_str(args_json).unwrap_or_else(|_| json!({}));
+                let same = |p: &&Value| {
+                    p["functionCall"]["name"] == *name
+                        && p["functionCall"].get("args").unwrap_or(&json!({})) == &args
+                };
+                let mut sent = match signed.iter().position(same) {
+                    Some(at) => signed.remove(at).clone(),
+                    None => {
+                        let mut call = json!({"name": name, "args": args});
+                        if let Some(id) = id(call_id) {
+                            call["id"] = id;
+                        }
+                        json!({ "functionCall": call })
+                    }
+                };
+                // Of calls made side by side, only the first is signed.
+                if calls == 0
+                    && sent.get("thoughtSignature").is_none()
+                    && !is_2_5(&req.model.model_id)
+                {
+                    sent["thoughtSignature"] = json!(NO_SIGNATURE);
+                }
+                calls += 1;
+                out.push(sent);
+            }
+            Part::ToolResult {
+                call_id,
+                content,
+                is_error,
+            } => {
+                let key = if *is_error { "error" } else { "output" };
+                let mut result = json!({
+                    "name": names.get(call_id.as_str()).copied().unwrap_or("unknown"),
+                    "response": {key: result_text(content, false)},
+                });
+                if let Some(id) = id(call_id) {
+                    result["id"] = id;
+                }
+                out.push(json!({ "functionResponse": result }));
+            }
+            other => out.extend(encode_part(other, req)),
+        }
+    }
+    out
+}
+
+fn encode_message<'a>(
+    msg: &'a RenderedMessage,
+    req: &BackendRequest,
+    names: &mut HashMap<&'a str, &'a str>,
+) -> Option<Value> {
+    let parts = encode_parts(msg, req, names);
     // Replay the model's own stored turn rather than rebuilding it: a
     // thoughtSignature is validated against the exact parts array it came in,
     // so position and neighbours matter.
@@ -64,44 +162,49 @@ fn encode_message(msg: &RenderedMessage, req: &BackendRequest) -> Option<Value> 
         }
     }
 
-    let parts: Vec<Value> = msg
-        .parts
-        .iter()
-        .filter_map(|p| encode_part(p, req))
-        .collect();
     if parts.is_empty() {
         return None;
     }
     Some(json!({"role": role_str(msg.role), "parts": parts}))
 }
 
+/// The `thinkingConfig` for `mode`, or none to leave the model at its default.
+fn thinking_config(model_id: &str, mode: ThinkingMode) -> Option<Value> {
+    // `includeThoughts` is what makes thought parts appear at all.
+    match mode {
+        // The others refuse to go without, or never think.
+        ThinkingMode::Off => {
+            (is_2_5(model_id) && model_id.contains("flash")).then(|| json!({"thinkingBudget": 0}))
+        }
+        ThinkingMode::Adaptive if is_2_5(model_id) => {
+            Some(json!({"includeThoughts": true, "thinkingBudget": -1}))
+        }
+        ThinkingMode::Adaptive => Some(json!({"includeThoughts": true})),
+        ThinkingMode::Enabled { budget_tokens } if is_2_5(model_id) => {
+            Some(json!({"includeThoughts": true, "thinkingBudget": budget_tokens}))
+        }
+        // The two levels every later model has.
+        ThinkingMode::Enabled { budget_tokens } => {
+            let level = if budget_tokens >= 8192 { "high" } else { "low" };
+            Some(json!({"includeThoughts": true, "thinkingLevel": level}))
+        }
+    }
+}
+
 /// Build the JSON body for `:streamGenerateContent`.
 #[must_use]
 pub fn build_body(req: &BackendRequest) -> Value {
+    let mut names = HashMap::new();
     let contents: Vec<Value> = req
         .view
         .messages
         .iter()
-        .filter_map(|m| encode_message(m, req))
+        .filter_map(|m| encode_message(m, req, &mut names))
         .collect();
 
     let mut generation = json!({ "maxOutputTokens": req.max_output_tokens });
-    match req.thinking {
-        // `includeThoughts` is what makes thought parts (and their signatures)
-        // appear at all, so asking for thinking without it yields nothing to
-        // replay.
-        ThinkingMode::Off => {
-            generation["thinkingConfig"] = json!({"thinkingBudget": 0});
-        }
-        ThinkingMode::Adaptive => {
-            generation["thinkingConfig"] = json!({"includeThoughts": true, "thinkingBudget": -1});
-        }
-        ThinkingMode::Enabled { budget_tokens } => {
-            generation["thinkingConfig"] = json!({
-                "includeThoughts": true,
-                "thinkingBudget": budget_tokens,
-            });
-        }
+    if let Some(config) = thinking_config(&req.model.model_id, req.thinking) {
+        generation["thinkingConfig"] = config;
     }
 
     let mut body = json!({
@@ -113,6 +216,16 @@ pub fn build_body(req: &BackendRequest) -> Value {
         if !system.is_empty() {
             body["systemInstruction"] = json!({ "parts": [{ "text": system }] });
         }
+    }
+    if !req.tools.is_empty() {
+        // `parametersJsonSchema`, not `parameters`: that takes only some of
+        // JSON Schema, and a tool server may use any of it.
+        let functions: Vec<Value> = req
+            .tools
+            .iter()
+            .map(|t| json!({"name": t.name, "description": t.description, "parametersJsonSchema": t.input_schema}))
+            .collect();
+        body["tools"] = json!([{ "functionDeclarations": functions }]);
     }
     body
 }
@@ -128,7 +241,7 @@ mod tests {
 
     fn request(messages: Vec<RenderedMessage>, system: Option<&str>) -> BackendRequest {
         BackendRequest {
-            model: ModelRef::new("gemini", "gemini-test-1"),
+            model: ModelRef::new("gemini", "gemini-2.5-flash"),
             view: RenderedView {
                 system: system.map(str::to_owned),
                 messages,

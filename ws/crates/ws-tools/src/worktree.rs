@@ -2,7 +2,7 @@
 //! own branch, kept inside `.git` so it never shows among the project's files.
 //! Its work reaches the user's files only when they merge it.
 
-use crate::git::run;
+use crate::git::run_without_hooks as run;
 use serde::Serialize;
 use std::path::Path;
 
@@ -198,8 +198,7 @@ pub fn seal(top: &str, message: &str) -> Result<bool, String> {
         return Ok(false);
     }
     let mut args: Vec<&str> = IDENTITY.to_vec();
-    // Hooks are the user's checks for their own commits, not a helper's.
-    args.extend(["commit", "-q", "--no-verify", "-m", message]);
+    args.extend(["commit", "-q", "-m", message]);
     git(top, &args).map(|_| true)
 }
 
@@ -263,9 +262,18 @@ pub fn diff(root: &str, base: &str, branch: &str) -> Result<String, String> {
     Ok(text)
 }
 
+/// The paths `git diff` with `args` lists.
+fn diff_names(root: &str, args: &[&str]) -> Result<Vec<String>, String> {
+    let all = [&["diff", "--name-only", "--no-renames", "-z"], args].concat();
+    let out = run(root, &all, None, &[])?;
+    let names = out.split('\0').filter(|p| !p.is_empty());
+    Ok(names.map(str::to_owned).collect())
+}
+
 /// Put the helper's changes into the user's files, uncommitted, then remove
 /// its worktree. A clean apply first; if the user changed the same lines
-/// meanwhile, a three-way merge that may leave conflict markers to resolve.
+/// meanwhile, a three-way merge that may leave conflict markers to resolve,
+/// in the files the answer names.
 ///
 /// # Errors
 /// The changes cannot be applied even with a three-way merge; nothing is
@@ -285,14 +293,36 @@ pub fn merge(root: &str, base: &str, branch: &str) -> Result<String, String> {
     {
         "Merged into your files. Review and commit them when ready.".to_owned()
     } else {
-        run(
+        // A three-way merge works from git's copy of each file, and refuses
+        // one whose latest changes git has not got.
+        let mut both = diff_names(&top, &[base, branch])?;
+        let unsaved = diff_names(&top, &[])?;
+        both.retain(|p| unsaved.contains(p));
+        if !both.is_empty() {
+            return Err(format!(
+                "Nothing was merged: you both changed some of the same lines, and your changes to {} are not committed. Commit them, then merge again.",
+                both.join(", ")
+            ));
+        }
+        let applied = run(
             &top,
             &["apply", "--3way", "--whitespace=nowarn"],
             Some(patch.as_bytes()),
             &[],
-        )
-        .map_err(|e| format!("Could not merge: {e}"))?;
-        "Merged with a three-way merge. Look for conflict markers where you had changed the same lines.".to_owned()
+        );
+        // With conflicts it has merged, though git calls that a failure.
+        let conflicts = diff_names(&top, &["--diff-filter=U"])?;
+        match applied {
+            Ok(_) => {
+                "Merged into your files with a three-way merge. Review and commit them when ready."
+                    .to_owned()
+            }
+            Err(_) if !conflicts.is_empty() => format!(
+                "Merged, with conflicts in {}: your lines and theirs are both there, between <<<<<<< and >>>>>>> marks. Keep what you want and delete the marks.",
+                conflicts.join(", ")
+            ),
+            Err(e) => return Err(format!("Could not merge: {e}")),
+        }
     };
     discard(root, branch)?;
     Ok(note)
@@ -467,5 +497,72 @@ mod tests {
     fn a_folder_outside_git_gets_no_worktree() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(create(dir.path().to_str().unwrap(), "x").unwrap(), None);
+    }
+
+    /// A program git would run on its own must not run because an agent wrote
+    /// a file: its edits are not approved one by one.
+    #[test]
+    fn hooks_an_agent_wrote_do_not_run() {
+        let Some(dir) = repo() else { return };
+        let root = dir.path().to_str().unwrap();
+        // As husky sets it up: the hooks are among the project's own files.
+        git(root, &["config", "core.hooksPath", ".husky/_"]).unwrap();
+        for hook in [
+            "post-checkout",
+            "post-commit",
+            "post-index-change",
+            "prepare-commit-msg",
+        ] {
+            crate::write_hook(&dir.path().join(".husky/_").join(hook));
+        }
+        let wt = create(root, "h1").unwrap().unwrap();
+        crate::files::write_text(&wt.folder, "a.txt", "changed\n").unwrap();
+        assert!(seal(&wt.top, "worker").unwrap());
+        merge(root, &wt.base, &wt.branch).unwrap();
+        assert!(
+            !dir.path().join("ran").exists(),
+            "a hook ran in the project"
+        );
+        assert!(
+            !read(root, "a.txt").contains("one"),
+            "the work still merges"
+        );
+    }
+
+    /// The user changed the same line meanwhile: the merge happens, with both
+    /// versions marked, and says so.
+    #[test]
+    fn a_merge_with_conflicts_says_where_they_are() {
+        let Some(dir) = repo() else { return };
+        let root = dir.path().to_str().unwrap();
+        let wt = create(root, "m1").unwrap().unwrap();
+        std::fs::write(Path::new(&wt.folder).join("a.txt"), "theirs\ntwo\n").unwrap();
+        std::fs::write(Path::new(&wt.folder).join("new.txt"), "fresh\n").unwrap();
+        assert!(seal(&wt.top, "worker").unwrap());
+        std::fs::write(dir.path().join("a.txt"), "mine\ntwo\n").unwrap();
+
+        // Not committed: git has no safe copy of it, so nothing is touched.
+        let refused = merge(root, &wt.base, &wt.branch).unwrap_err();
+        assert!(
+            refused.contains("Commit") && refused.contains("a.txt"),
+            "{refused}"
+        );
+        assert_eq!(read(root, "a.txt"), "mine\ntwo\n");
+        assert!(!dir.path().join("new.txt").exists());
+
+        git(root, &["commit", "-q", "-am", "mine"]).unwrap();
+        let said = merge(root, &wt.base, &wt.branch).unwrap();
+        assert!(
+            said.contains("conflict") && said.contains("a.txt"),
+            "{said}"
+        );
+        assert!(!said.contains("new.txt"), "{said}");
+        let merged = read(root, "a.txt");
+        assert!(
+            merged.contains("mine") && merged.contains("theirs"),
+            "{merged}"
+        );
+        assert_eq!(read(root, "new.txt"), "fresh\n");
+        assert_eq!(changes(root, &wt.base, &wt.branch).unwrap(), None);
     }
 }

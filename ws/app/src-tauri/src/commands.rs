@@ -138,6 +138,8 @@ pub struct ModelOption {
     pub unprofiled: bool,
     /// On its provider's own list, so a pick missing from that list is gone.
     pub listed: bool,
+    /// False when it can only chat: its connection carries no tools.
+    pub tools: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -675,6 +677,7 @@ fn model_options(
     listed: Vec<ModelInfo>,
     profiled: Vec<(ModelRef, bool)>,
     unprofiled: impl Fn(&ModelRef) -> bool,
+    tools: impl Fn(&ModelRef) -> bool,
 ) -> Vec<ModelOption> {
     let local = |m: &ModelRef| m.backend.as_str() == crate::state::LOCAL;
     let answered: HashSet<BackendId> = listed.iter().map(|i| i.model.backend.clone()).collect();
@@ -690,6 +693,7 @@ fn model_options(
                 // the file, so the warning would be false there.
                 unprofiled: !local(&info.model) && unprofiled(&info.model),
                 listed: !local(&info.model),
+                tools: tools(&info.model),
                 model_id: info.model.model_id,
             });
         }
@@ -697,6 +701,7 @@ fn model_options(
     for (model, user_edited) in profiled {
         if (local(&model) || !answered.contains(&model.backend)) && seen.insert(model.clone()) {
             options.push(ModelOption {
+                tools: tools(&model),
                 backend: model.backend.to_string(),
                 display_name: model.model_id.clone(),
                 model_id: model.model_id,
@@ -761,9 +766,12 @@ pub async fn list_models(state: State<'_, AppState>) -> CmdResult<Vec<ModelOptio
             }
         }
     }
-    Ok(model_options(listed, profiled, |m| {
-        profiles.is_unprofiled(m)
-    }))
+    Ok(model_options(
+        listed,
+        profiled,
+        |m| profiles.is_unprofiled(m),
+        |m| state.orchestrator.tools_enabled(m),
+    ))
 }
 
 /// The backends the app knows about, for grouping the picker and for the
@@ -799,13 +807,11 @@ pub fn save_compat_provider(
     base_url: String,
     extra_headers: std::collections::BTreeMap<String, String>,
 ) -> CmdResult<()> {
-    if id.trim().is_empty() || base_url.trim().is_empty() {
+    let id = id.trim();
+    if id.is_empty() || base_url.trim().is_empty() {
         return Err("an endpoint needs an id and a base URL".to_owned());
     }
-    // A built-in id would shadow one of the first-party adapters.
-    if crate::state::BUILT_IN.contains(&id.as_str()) {
-        return Err(format!("{id} is a built-in backend; choose another id"));
-    }
+    check_endpoint_id(id)?;
     check_endpoint(&base_url, &extra_headers)?;
 
     let store = state.store.lock().map_err(|_| "store unavailable")?;
@@ -819,6 +825,17 @@ pub fn save_compat_provider(
             enabled: true,
         })
         .map_err(err)
+}
+
+/// An endpoint's key is saved and sent under its id, and its models are listed
+/// under it, so it cannot be one Workspace uses for something else.
+fn check_endpoint_id(id: &str) -> Result<(), String> {
+    if crate::state::has_own_secret(id) || id.eq_ignore_ascii_case(crate::state::LOCAL) {
+        return Err(format!(
+            "Workspace uses the id {id} itself; choose another, like my-{id}"
+        ));
+    }
+    Ok(())
 }
 
 /// An endpoint receives the API key on every request, so it must be reachable
@@ -939,7 +956,7 @@ pub fn set_model_profile(
 
 /// The chats' encryption key sits beside the API keys: the UI may not touch it.
 fn api_account(backend: &str) -> CmdResult<&str> {
-    if backend == ws_store::encryption::KEY_ACCOUNT {
+    if backend.eq_ignore_ascii_case(ws_store::encryption::KEY_ACCOUNT) {
         return Err(err("that name is reserved for the chats' encryption key"));
     }
     Ok(backend)
@@ -1641,7 +1658,10 @@ mod tests {
     // Tests may unwrap and expect: a panic is the failure report.
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::{check_endpoint, coordinate_parts, current_lists, model_options};
+    use super::{
+        api_account, check_endpoint, check_endpoint_id, coordinate_parts, current_lists,
+        model_options,
+    };
     use std::collections::{BTreeMap, HashMap};
     use ws_context::{BackendId, ModelInfo, ModelRef, Part};
 
@@ -1703,13 +1723,18 @@ mod tests {
             (ModelRef::new("openrouter", "a:batch"), true),
             (ModelRef::new("offline", "mine"), true),
         ];
-        let shown: Vec<_> = model_options(offered("openrouter", &["a"]).1, profiled, |_| false)
+        let listed = offered("openrouter", &["a"]).1;
+        let tools = |m: &ModelRef| m.backend.as_str() == "openrouter";
+        let shown: Vec<_> = model_options(listed, profiled, |_| false, tools)
             .into_iter()
-            .map(|o| (o.display_name, o.listed))
+            .map(|o| (o.display_name, o.listed, o.tools))
             .collect();
         assert_eq!(
             shown,
-            [("mine".to_owned(), false), ("Name of a".to_owned(), true)]
+            [
+                ("mine".to_owned(), false, false),
+                ("Name of a".to_owned(), true, true)
+            ]
         );
     }
 
@@ -1718,6 +1743,27 @@ mod tests {
             .iter()
             .map(|n| ((*n).to_owned(), "v".to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn an_endpoint_cannot_take_a_name_workspace_keeps_something_under() {
+        // Its key is saved and sent under its name: as "github" it would be
+        // sent the GitHub token. Windows' store takes either case.
+        for taken in [
+            "openai",
+            "OpenAI",
+            "github",
+            "GitHub",
+            "chat-encryption-key",
+            "Chat-Encryption-Key",
+            "local",
+        ] {
+            assert!(check_endpoint_id(taken).is_err(), "{taken}");
+        }
+        for free in ["openrouter", "groq", "my-local", "local-llama"] {
+            assert!(check_endpoint_id(free).is_ok(), "{free}");
+        }
+        assert!(api_account("CHAT-encryption-key").is_err());
     }
 
     #[test]

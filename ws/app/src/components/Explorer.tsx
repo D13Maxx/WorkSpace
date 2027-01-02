@@ -4,6 +4,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { api, pickFile, pickFolder, type FileEntry } from "../api";
+import { absolute, relativeTo, splitFile } from "../paths";
 import { opensHere } from "./FileViewer";
 import { I, Icon } from "./icons";
 
@@ -350,22 +351,16 @@ export function Explorer({
 
   /** The open folder holding `folder`, or `folder` itself as a new root. */
   const locate = (folder: string): Place => {
-    const lower = folder.replace(/[\\/]+$/, "").toLowerCase();
     for (const root of folders) {
-      const r = root.replace(/[\\/]+$/, "");
-      if (lower === r.toLowerCase()) return { root, dir: "" };
-      if (lower.startsWith(r.toLowerCase() + "\\")) {
-        return { root, dir: folder.slice(r.length + 1).replace(/[\\/]+$/, "").replace(/\\/g, "/") };
-      }
+      const dir = relativeTo(root, folder);
+      if (dir !== null) return { root, dir };
     }
     return { root: folder, dir: "" };
   };
 
   /** Ask where, in Windows' folder picker, then ask for the name. */
   const startCreate = async (kind: "file" | "folder") => {
-    const start = place
-      ? place.root.replace(/[\\/]+$/, "") + (place.dir ? "\\" + place.dir.replace(/\//g, "\\") : "")
-      : undefined;
+    const start = place ? absolute(place.root, place.dir) : undefined;
     const folder = await pickFolder(start, `Where should the new ${kind} go?`);
     if (!folder) return;
     const p = locate(folder);
@@ -430,8 +425,7 @@ export function Explorer({
     if (creating === "folder" && outside) {
       try {
         await api.createDir(outside, typed);
-        const sep = outside.includes("\\") ? "\\" : "/";
-        const made = outside.replace(/[\\/]+$/, "") + sep + typed.replace(/\//g, sep);
+        const made = absolute(outside, typed);
         onAddFolder(made);
         setPicked({ root: made, dir: "" });
         setOutside(null);
@@ -467,17 +461,14 @@ export function Explorer({
   const openPicked = async () => {
     const file = await pickFile();
     if (!file) return;
-    const lower = file.toLowerCase();
-    const root = folders.find((f) => lower.startsWith(f.replace(/[\\/]+$/, "").toLowerCase() + "\\"));
-    if (root) {
-      const rel = file.slice(root.replace(/[\\/]+$/, "").length + 1).replace(/\\/g, "/");
-      onOpenFile({ root, path: rel });
-    } else {
-      // Outside every open folder: open its folder too.
-      const cut = file.lastIndexOf("\\");
-      onAddFolder(file.slice(0, cut));
-      onOpenFile({ root: file.slice(0, cut), path: file.slice(cut + 1) });
+    for (const root of folders) {
+      const path = relativeTo(root, file);
+      if (path !== null) return onOpenFile({ root, path });
     }
+    // Outside every open folder: open its folder too.
+    const loose = splitFile(file);
+    onAddFolder(loose.root);
+    onOpenFile(loose);
   };
 
   return (

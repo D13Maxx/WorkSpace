@@ -109,6 +109,10 @@ impl ChatBackend for OpenAiBackend {
         self.profiles.capabilities(model)
     }
 
+    fn supports_tools(&self, _model: &ModelRef) -> bool {
+        true
+    }
+
     async fn stream(
         &self,
         request: BackendRequest,

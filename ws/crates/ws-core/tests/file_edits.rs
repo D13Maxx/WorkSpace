@@ -125,7 +125,7 @@ async fn an_edit_is_shown_as_a_diff_and_undo_restores_the_exact_bytes() {
 
     let edits = h.orch.file_edits(conv).unwrap();
     assert_eq!(edits.len(), 1);
-    assert_eq!(edits[0].call_id, "c1");
+    let id = &edits[0].call_id;
     assert!(
         edits[0].diff.contains("-two") && edits[0].diff.contains("+TWO"),
         "{}",
@@ -133,7 +133,7 @@ async fn an_edit_is_shown_as_a_diff_and_undo_restores_the_exact_bytes() {
     );
     assert!(!edits[0].undone);
 
-    h.orch.undo_edit("c1").unwrap();
+    h.orch.undo_edit(id).unwrap();
     assert_eq!(
         std::fs::read(h.file("a.rs")).unwrap(),
         b"one\r\ntwo\r\n",
@@ -141,7 +141,7 @@ async fn an_edit_is_shown_as_a_diff_and_undo_restores_the_exact_bytes() {
     );
     assert!(h.orch.file_edits(conv).unwrap()[0].undone);
     assert!(
-        matches!(h.orch.undo_edit("c1"), Err(CoreError::UndoRefused(_))),
+        matches!(h.orch.undo_edit(id), Err(CoreError::UndoRefused(_))),
         "only once"
     );
 }
@@ -151,10 +151,11 @@ async fn undo_is_refused_once_the_file_has_changed_again() {
     // Restoring would silently throw away whatever changed it since.
     let h = harness(write("a.rs", "agent\n"));
     std::fs::write(h.file("a.rs"), "original\n").unwrap();
-    h.turn(true).await;
+    let conv = h.turn(true).await;
     std::fs::write(h.file("a.rs"), "the user kept typing\n").unwrap();
 
-    let err = h.orch.undo_edit("c1").unwrap_err().to_string();
+    let id = &h.orch.file_edits(conv).unwrap()[0].call_id;
+    let err = h.orch.undo_edit(id).unwrap_err().to_string();
     assert!(err.contains("changed since"), "{err}");
     assert_eq!(
         std::fs::read_to_string(h.file("a.rs")).unwrap(),
@@ -167,13 +168,10 @@ async fn undo_is_refused_once_the_file_has_changed_again() {
 async fn undoing_a_created_file_removes_it() {
     let h = harness(write("new.rs", "fn x() {}\n"));
     let conv = h.turn(true).await;
-    assert!(
-        h.orch.file_edits(conv).unwrap()[0]
-            .diff
-            .contains("/dev/null")
-    );
+    let edit = &h.orch.file_edits(conv).unwrap()[0];
+    assert!(edit.diff.contains("/dev/null"));
 
-    h.orch.undo_edit("c1").unwrap();
+    h.orch.undo_edit(&edit.call_id).unwrap();
     assert!(!h.file("new.rs").exists());
 }
 
@@ -296,10 +294,11 @@ async fn each_file_a_script_changes_gets_its_own_diff_and_undo() {
 
     let edits = h.orch.file_edits(conv).unwrap();
     let ids: Vec<&str> = edits.iter().map(|e| e.call_id.as_str()).collect();
-    assert_eq!(ids, ["s1#1", "s1#2"], "an unchanged file is not an edit");
+    assert_eq!(ids.len(), 2, "an unchanged file is not an edit");
+    assert!(ids[0].ends_with("~s1#1") && ids[1].ends_with("~s1#2"));
     assert!(edits[0].diff.contains("-A1") && edits[0].diff.contains("+A2"));
 
-    h.orch.undo_edit("s1#2").unwrap();
+    h.orch.undo_edit(ids[1]).unwrap();
     assert!(
         !h.file("b.rs").exists(),
         "undoing a creation removes the file"
@@ -309,7 +308,7 @@ async fn each_file_a_script_changes_gets_its_own_diff_and_undo() {
         "A2",
         "the other edit stays"
     );
-    h.orch.undo_edit("s1#1").unwrap();
+    h.orch.undo_edit(ids[0]).unwrap();
     assert_eq!(std::fs::read_to_string(h.file("a.rs")).unwrap(), "A1");
 }
 
@@ -336,4 +335,48 @@ async fn approval_can_depend_on_what_a_call_will_do() {
         !h.file("b.rs").exists(),
         "a call that asks and is declined never runs"
     );
+}
+
+/// Some providers number calls from 0 in every chat, some in every reply, and
+/// some send no id at all. Each edit is still recorded, and undone alone.
+#[tokio::test]
+async fn edits_are_kept_apart_when_a_provider_reuses_call_ids() {
+    let call = |path: &str| {
+        let args = serde_json::json!({"path": path, "content": path}).to_string();
+        Scripted::calls("call_0", "write_file", &args)
+    };
+    let done = || Scripted::Text(vec!["done".to_owned()]);
+    let worker = Scripted::calls(
+        "call_0",
+        "dispatch_agent",
+        r#"{"agent":"worker","prompt":"x"}"#,
+    );
+    let h = harness(vec![
+        // One chat, two replies; another chat; then a worker, two replies again.
+        call("a"),
+        call("b"),
+        done(),
+        call("c"),
+        done(),
+        worker,
+        call("d"),
+        call("e"),
+        done(),
+        done(),
+    ]);
+    for files in [vec!["a", "b"], vec!["c"], vec!["d", "e"]] {
+        let conv = h.turn(true).await;
+        let edits = h.orch.file_edits(conv).unwrap();
+        let names: Vec<_> = edits
+            .iter()
+            .map(|e| e.path.rsplit(['/', '\\']).next().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, files);
+        h.orch.undo_edit(&edits[0].call_id).unwrap();
+        assert!(!h.file(files[0]).exists(), "undone");
+        assert!(
+            files[1..].iter().all(|f| h.file(f).exists()),
+            "only that one"
+        );
+    }
 }

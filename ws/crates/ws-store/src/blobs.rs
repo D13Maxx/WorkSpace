@@ -60,36 +60,48 @@ impl BlobStore {
     }
 
     /// Bring every blob to how this store keeps them: sealed if it encrypts,
-    /// plain if not. Returns how many it rewrote. Safe to run again.
+    /// plain if not. Returns how many it rewrote. Safe to run again. One that
+    /// cannot be converted stays as it is, since either kind reads: this runs
+    /// at every start, and a bad file must not keep every chat shut.
     ///
     /// # Errors
-    /// A blob cannot be read, converted or written back.
+    /// The blobs cannot be listed.
     pub fn convert_all(&self) -> Result<usize> {
         let mut done = 0;
         for fan in fs::read_dir(&self.root)?.flatten() {
-            if !fan.path().is_dir() {
+            let Ok(entries) = fs::read_dir(fan.path()) else {
                 continue;
-            }
-            for entry in fs::read_dir(fan.path())?.flatten() {
+            };
+            for entry in entries.flatten() {
                 let path = entry.path();
                 if path.extension().is_some() {
                     continue; // a .partial from a crash
                 }
-                // Only the start, to skip what is already right: this runs at every start.
-                if is_sealed(&path)? == self.encrypt {
-                    continue;
+                match self.convert(&path) {
+                    Ok(converted) => done += usize::from(converted),
+                    Err(e) => {
+                        tracing::warn!(path = %path.display(), error = %e, "left a blob as it was");
+                    }
                 }
-                let bytes = fs::read(&path)?;
-                let new = if self.encrypt {
-                    self.key()?.seal(&bytes)?
-                } else {
-                    self.key()?.open(&bytes)?
-                };
-                write_new(&path, &new)?;
-                done += 1;
             }
         }
         Ok(done)
+    }
+
+    /// Returns whether there was anything to do.
+    fn convert(&self, path: &Path) -> Result<bool> {
+        // Only the start, to skip what is already right.
+        if is_sealed(path)? == self.encrypt {
+            return Ok(false);
+        }
+        let bytes = fs::read(path)?;
+        let new = if self.encrypt {
+            self.key()?.seal(&bytes)?
+        } else {
+            self.key()?.open(&bytes)?
+        };
+        write_new(path, &new)?;
+        Ok(true)
     }
 
     /// Two-level fan-out keeps any single directory from holding every blob.
@@ -257,5 +269,25 @@ mod tests {
         let sha = store.put(b"content").unwrap();
         let expected = store.root().join(&sha[0..2]).join(&sha);
         assert!(expected.exists(), "blob should live under its hash prefix");
+    }
+
+    /// This runs at every start: one bad file must not keep every chat shut.
+    #[test]
+    fn a_blob_that_cannot_be_converted_is_left_and_the_rest_go_on() {
+        let (_dir, plain) = store();
+        let good = plain.put(b"kept").unwrap();
+        // Sealed with a key that is gone.
+        let other = plain.clone().with_key(Some(DataKey::generate()), true);
+        let lost = other.put(b"lost").unwrap();
+        // And one that cannot even be read: a folder by a blob's name.
+        fs::create_dir_all(plain.path_for(&"0".repeat(64))).unwrap();
+
+        let key = Some(DataKey::generate());
+        let sealing = plain.clone().with_key(key.clone(), true);
+        assert_eq!(sealing.convert_all().unwrap(), 1, "the good one is sealed");
+        let opening = plain.with_key(key, false);
+        assert_eq!(opening.convert_all().unwrap(), 1, "and opened again");
+        assert_eq!(opening.get(&good).unwrap(), b"kept");
+        assert!(opening.exists(&lost), "what cannot be read is not touched");
     }
 }

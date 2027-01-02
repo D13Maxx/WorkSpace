@@ -31,11 +31,36 @@ use ws_tools::{files, workspace};
 // `manage` comes from the Manager trait.
 use tauri::Manager as _;
 
+/// Why Workspace could not start, for the user: a released build has no
+/// console to say it in, and there is no window yet.
+fn start_failure(why: &str, data: &std::path::Path) -> String {
+    let keyring = if cfg!(windows) {
+        "Windows Credential Manager"
+    } else {
+        "your desktop's keyring, which may be locked"
+    };
+    format!(
+        "{why}\n\nYour chats and settings are in\n{}\n\nThe key to your chats is in {keyring}. If that is the trouble, put it right and start Workspace again.",
+        data.display()
+    )
+}
+
+/// Say why in a system dialog, then quit.
+fn cannot_start(app: &tauri::AppHandle, why: &str, data: &std::path::Path) {
+    use tauri_plugin_dialog::{DialogExt as _, MessageDialogKind};
+    tracing::error!(error = why, "could not start");
+    let quit = app.clone();
+    app.dialog()
+        .message(start_failure(why, data))
+        .title("Workspace could not start")
+        .kind(MessageDialogKind::Error)
+        .show(move |_| quit.exit(1));
+}
+
 /// Build and run the desktop app.
 ///
 /// # Panics
-/// Panics if the app data directory is unavailable or the database cannot be
-/// opened, both of which make the app unusable rather than degraded.
+/// Panics if the webview is unavailable, and with it any way to show a window.
 #[allow(
     clippy::expect_used,
     reason = "startup failure is fatal and documented above; there is no UI yet to report it in"
@@ -59,6 +84,10 @@ pub fn run() {
                 }
                 return;
             }
+            // It could not start, and is saying why: there is nothing to show.
+            if app.try_state::<AppState>().is_none() {
+                return;
+            }
             // Also brings it back from the tray.
             tray::show_main(app);
             blueprint::open_from_args(app, &argv, &cwd);
@@ -79,7 +108,14 @@ pub fn run() {
             }
         })
         .setup(|app| {
-            let state = AppState::initialise(app)?;
+            let state = match AppState::initialise(app) {
+                Ok(state) => state,
+                Err(e) => {
+                    let data = app.path().app_data_dir().unwrap_or_default();
+                    cannot_start(app.handle(), &e.to_string(), &data);
+                    return Ok(());
+                }
+            };
             app.manage(state);
             let cwd = std::env::current_dir().unwrap_or_default();
             let args: Vec<String> = std::env::args().collect();
@@ -225,4 +261,17 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("the Tauri application failed to start");
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_start_that_fails_says_why_and_where_the_chats_are() {
+        let why = "your chats are encrypted, and their key is missing";
+        let said = super::start_failure(why, std::path::Path::new("the/data/folder"));
+        assert!(
+            said.starts_with(why) && said.contains("the/data/folder"),
+            "{said}"
+        );
+    }
 }

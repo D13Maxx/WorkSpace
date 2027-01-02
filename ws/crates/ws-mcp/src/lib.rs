@@ -17,8 +17,14 @@ use rmcp::service::{Peer, RoleClient, RunningService};
 use rmcp::transport::TokioChildProcess;
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
 use ws_context::ToolSpec;
 use ws_core::{ToolHost, ToolOutput};
+
+/// How long a server may take to answer. Long, since `npx` and `uvx` download
+/// it the first time, and nothing waits for it meanwhile.
+const START_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -165,7 +171,7 @@ struct Server {
 
 /// Every connected server's tools, behind one [`ToolHost`].
 pub struct McpTools {
-    servers: Vec<Server>,
+    servers: Vec<Arc<Server>>,
     tools: Vec<Offered>,
 }
 
@@ -188,75 +194,125 @@ pub struct ServerStatus {
     pub tools: usize,
     /// Why it failed to start, if it did.
     pub error: Option<String>,
+    /// It has not answered yet.
+    pub starting: bool,
 }
 
 impl McpTools {
     /// Start every configured server and list its tools. A server that fails
     /// is reported in the status list and skipped, never fatal to the rest.
     pub async fn connect(config: &McpConfig) -> (Self, Vec<ServerStatus>) {
+        Self::connect_each(config, |_, _| {}).await
+    }
+
+    /// As [`McpTools::connect`], telling `ready` of the servers so far each
+    /// time one more has started or failed, so one that is slow or silent
+    /// holds up none of the others.
+    pub async fn connect_each(
+        config: &McpConfig,
+        ready: impl Fn(Self, Vec<ServerStatus>),
+    ) -> (Self, Vec<ServerStatus>) {
+        let mut starting = tokio::task::JoinSet::new();
+        for (i, (id, cfg)) in config.mcp_servers.iter().enumerate() {
+            let (id, cfg) = (id.clone(), cfg.clone());
+            starting.spawn(async move { (i, start_within(START_LIMIT, &id, &cfg).await) });
+        }
+        // Kept in the config's order, not the order they finish in.
+        let mut done: Vec<_> = config.mcp_servers.keys().map(|_| None).collect();
+        while let Some(joined) = starting.join_next().await {
+            let Ok((i, result)) = joined else { continue };
+            done[i] = Some(result);
+            let (host, status) = Self::so_far(config, &done);
+            ready(host, status);
+        }
+        Self::so_far(config, &done)
+    }
+
+    /// The tools of the servers that have started, and how each one is doing.
+    fn so_far(
+        config: &McpConfig,
+        done: &[Option<Result<Started, String>>],
+    ) -> (Self, Vec<ServerStatus>) {
         let mut host = Self {
             servers: Vec::new(),
             tools: Vec::new(),
         };
         let mut status = Vec::new();
-        for (id, cfg) in &config.mcp_servers {
-            match host.add(id, cfg).await {
-                Ok(n) => status.push(ServerStatus {
-                    id: id.clone(),
-                    tools: n,
-                    error: None,
-                }),
-                Err(e) => {
-                    tracing::warn!(server = %id, error = %e, "MCP server did not start");
-                    status.push(ServerStatus {
-                        id: id.clone(),
-                        tools: 0,
-                        error: Some(e),
-                    });
-                }
+        for (id, result) in config.mcp_servers.keys().zip(done) {
+            let started = result.as_ref().and_then(|r| r.as_ref().ok());
+            if let Some(Started { server, tools }) = started {
+                let at = host.servers.len();
+                host.servers.push(server.clone());
+                let tools = tools.iter().cloned();
+                host.tools
+                    .extend(tools.map(|t| Offered { server: at, ..t }));
             }
+            status.push(ServerStatus {
+                id: id.clone(),
+                tools: started.map_or(0, |s| s.tools.len()),
+                error: result.as_ref().and_then(|r| r.as_ref().err().cloned()),
+                starting: result.is_none(),
+            });
         }
         (host, status)
     }
+}
 
-    async fn add(&mut self, id: &str, cfg: &ServerConfig) -> Result<usize, String> {
-        let spawn = |program: &str| {
-            let mut cmd = tokio::process::Command::new(program);
-            // Restarting from Settings drops the old servers: they must exit.
-            cmd.args(&cfg.args).envs(&cfg.env).kill_on_drop(true);
-            #[cfg(windows)]
-            cmd.creation_flags(0x0800_0000); // no console window
-            TokioChildProcess::new(cmd)
-        };
-        // `npx` is `npx.cmd` on Windows, which a bare name does not find.
-        let transport = match spawn(&cfg.command) {
-            Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::NotFound => {
-                spawn(&format!("{}.cmd", cfg.command))
-            }
-            other => other,
-        }
-        .map_err(|e| format!("could not run `{}`: {e}", cfg.command))?;
-        let service = ().serve(transport).await.map_err(|e| e.to_string())?;
-        let peer = service.peer().clone();
-        let listed = peer.list_all_tools().await.map_err(|e| e.to_string())?;
+/// A server that has answered, and what it offers.
+struct Started {
+    server: Arc<Server>,
+    tools: Vec<Offered>,
+}
 
-        let server = self.servers.len();
-        let prefix = sanitise(id);
-        for tool in &listed {
-            let approved = cfg.auto_approve.iter().any(|n| *n == *tool.name);
-            self.tools.push(offered(&prefix, server, tool, approved));
+async fn start_within(limit: Duration, id: &str, cfg: &ServerConfig) -> Result<Started, String> {
+    tokio::time::timeout(limit, start(id, cfg))
+        .await
+        .unwrap_or_else(|_| {
+            Err(format!(
+                "it did not answer within {} seconds. It may be waiting for input: run its command in a terminal to see",
+                limit.as_secs()
+            ))
+        })
+        .inspect_err(|e| tracing::warn!(server = %id, error = %e, "MCP server did not start"))
+}
+
+async fn start(id: &str, cfg: &ServerConfig) -> Result<Started, String> {
+    let spawn = |program: &str| {
+        let mut cmd = tokio::process::Command::new(program);
+        // Restarting from Settings drops the old servers: they must exit.
+        cmd.args(&cfg.args).envs(&cfg.env).kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // no console window
+        TokioChildProcess::new(cmd)
+    };
+    // `npx` is `npx.cmd` on Windows, which a bare name does not find.
+    let transport = match spawn(&cfg.command) {
+        Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::NotFound => {
+            spawn(&format!("{}.cmd", cfg.command))
         }
-        self.servers.push(Server {
+        other => other,
+    }
+    .map_err(|e| format!("could not run `{}`: {e}", cfg.command))?;
+    let service = ().serve(transport).await.map_err(|e| e.to_string())?;
+    let peer = service.peer().clone();
+    let listed = peer.list_all_tools().await.map_err(|e| e.to_string())?;
+    let prefix = sanitise(id);
+    let tools = listed.iter().map(|tool| {
+        let approved = cfg.auto_approve.iter().any(|n| *n == *tool.name);
+        offered(&prefix, tool, approved)
+    });
+    Ok(Started {
+        tools: tools.collect(),
+        server: Arc::new(Server {
             id: id.to_owned(),
             root: project_root(&cfg.args),
             _service: service,
             peer,
-        });
-        Ok(listed.len())
-    }
+        }),
+    })
 }
 
-fn offered(prefix: &str, server: usize, tool: &Tool, approved: bool) -> Offered {
+fn offered(prefix: &str, tool: &Tool, approved: bool) -> Offered {
     Offered {
         spec: ToolSpec {
             // Prefixed so two servers can both have a `read_file`.
@@ -264,7 +320,7 @@ fn offered(prefix: &str, server: usize, tool: &Tool, approved: bool) -> Offered 
             description: tool.description.as_deref().unwrap_or_default().to_owned(),
             input_schema: serde_json::Value::Object((*tool.input_schema).clone()),
         },
-        server,
+        server: 0, // `so_far` says which
         tool_name: tool.name.to_string(),
         approved,
     }
@@ -497,5 +553,16 @@ mod tests {
     fn shell_tools_ask_even_when_marked_read_only() {
         assert!(runs_commands("execute_shell_command"));
         assert!(!runs_commands("find_symbol"));
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_answers_is_given_up_on_and_says_why() {
+        let cfg = McpConfig::parse(
+            r#"{"mcpServers": {"x": {"command": "python", "args": ["-c", "import time; time.sleep(60)"]}}}"#,
+        )
+        .unwrap();
+        let limit = Duration::from_secs(1);
+        let error = start_within(limit, "x", &cfg.mcp_servers["x"]).await.err();
+        assert!(error.unwrap().contains("did not answer within 1 seconds"));
     }
 }

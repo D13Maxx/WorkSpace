@@ -1,7 +1,7 @@
 // Checks language-server edits applied to files on disk: `node scripts/test-lsp-edits.mjs`.
 import assert from "node:assert/strict";
 
-const { applyTextEdits, editsByUri, uriPath, relativeTo } = await import("../src/lspEdits.ts");
+const { applyTextEdits, editsByUri, uriPath } = await import("../src/lspEdits.ts");
 
 const edit = (sl, sc, el, ec, newText) => ({ range: { start: { line: sl, character: sc }, end: { line: el, character: ec } }, newText });
 
@@ -35,8 +35,6 @@ assert.deepEqual(skipped, ["rename"]);
 
 // URIs as rust-analyzer sends them, and paths outside the project refused.
 assert.equal(uriPath("file:///c%3A/Users/me/proj/src/main.rs"), "c:/Users/me/proj/src/main.rs");
-assert.equal(relativeTo("C:\\Users\\me\\proj", "c:/Users/me/proj/src/main.rs"), "src/main.rs");
-assert.equal(relativeTo("C:\\Users\\me\\proj", "c:/Users/me/proj2/x.rs"), null, "a sibling folder is outside");
-assert.equal(relativeTo("C:\\Users\\me\\proj", "C:/Users/other/x.rs"), null);
+assert.equal(uriPath("file:///home/me/proj/a%20b.rs"), "/home/me/proj/a b.rs", "a Linux path keeps its first slash");
 
 console.log("language-server edits: ok");

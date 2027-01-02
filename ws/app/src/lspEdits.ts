@@ -63,14 +63,7 @@ export function applyTextEdits(text: string, edits: TextEdit[]): string {
 /** The file path a `file:` URI names, with `/` separators. Servers vary in
  *  how they encode it (`c%3A`, a lower-case drive), so it is decoded. */
 export function uriPath(uri: string): string {
-  return decodeURIComponent(uri.replace(/^file:\/\/\/?/, "")).replace(/\\/g, "/");
-}
-
-/** `path` relative to `root`, or null if it is outside it. Case is ignored,
- *  as Windows does. */
-export function relativeTo(root: string, path: string): string | null {
-  const r = root.replace(/\\/g, "/").replace(/\/+$/, "");
-  const p = path.replace(/\\/g, "/");
-  if (p.toLowerCase() === r.toLowerCase()) return "";
-  return p.toLowerCase().startsWith(r.toLowerCase() + "/") ? p.slice(r.length + 1) : null;
+  const path = decodeURIComponent(uri.replace(/^file:\/\//, "")).replace(/\\/g, "/");
+  // `/c:/…`: the slash is the URI's. In `/home/…` it is the path's.
+  return path.replace(/^\/(?=[a-z]:)/i, "");
 }

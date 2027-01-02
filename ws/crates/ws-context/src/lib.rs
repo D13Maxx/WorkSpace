@@ -33,5 +33,5 @@ pub use summary::{ContextSummary, SUMMARY_PROMPT_VERSION, summary_prompt};
 pub use token::{ByteEstimateCounter, TokenCounter};
 pub use view::{
     BuildViewParams, BuiltView, ContextView, OpaqueDropReason, RenderedMessage, RenderedView,
-    SummaryRequest, TransformNote, ViewMode, ViewPlan, build_view,
+    SummaryRequest, TransformNote, ViewMode, ViewPlan, build_view, input_budget,
 };

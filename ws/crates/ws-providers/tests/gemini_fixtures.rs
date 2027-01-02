@@ -296,3 +296,262 @@ fn the_raw_payload_records_the_model_version_the_response_reports() {
         Some("gemini-test-2026")
     );
 }
+
+// ---- tools ------------------------------------------------------------
+
+fn calls_of(events: &[BackendEvent]) -> Vec<(&str, Option<&str>, &str)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            BackendEvent::ToolCallDelta {
+                call_id,
+                name,
+                args_delta,
+            } => Some((call_id.as_str(), name.as_deref(), args_delta.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn message(role: Role, parts: Vec<Part>) -> RenderedMessage {
+    RenderedMessage {
+        source_id: MsgId::new(),
+        role,
+        parts,
+    }
+}
+
+fn call(id: &str, name: &str, args: &str) -> Part {
+    Part::ToolCall {
+        call_id: id.to_owned(),
+        name: name.to_owned(),
+        args_json: args.to_owned(),
+    }
+}
+
+fn result(id: &str, text: &str, is_error: bool) -> Part {
+    Part::ToolResult {
+        call_id: id.to_owned(),
+        content: vec![Part::text(text)],
+        is_error,
+    }
+}
+
+fn request(model: &str, messages: Vec<RenderedMessage>) -> BackendRequest {
+    BackendRequest {
+        model: ModelRef::new("test", model),
+        view: RenderedView {
+            system: None,
+            messages,
+        },
+        max_output_tokens: 1024,
+        thinking: ThinkingMode::Off,
+        raw_payloads: BTreeMap::new(),
+        blobs: BTreeMap::new(),
+        tools: vec![ws_context::ToolSpec {
+            name: "read_file".to_owned(),
+            description: "Read a file".to_owned(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "additionalProperties": false,
+            }),
+        }],
+    }
+}
+
+/// The parts of message `n` in the request.
+fn parts(body: &serde_json::Value, n: usize) -> Vec<serde_json::Value> {
+    body["contents"][n]["parts"].as_array().unwrap().clone()
+}
+
+#[test]
+fn function_calls_arrive_whole_and_end_the_reply_as_tool_use() {
+    for chunk in [usize::MAX, 7] {
+        let (events, decoder) = decode_chunked("function_calls.sse", chunk);
+        assert_eq!(text_of(&events), "Let me look.");
+        assert_eq!(
+            calls_of(&events),
+            [
+                ("fc-a", Some("read_file"), r#"{"path":"main.rs"}"#),
+                ("fc-b", Some("list_dir"), "{}"),
+            ]
+        );
+        assert!(events.contains(&BackendEvent::Done {
+            stop_reason: StopReason::ToolUse
+        }));
+        let kept = &decoder.raw_payload()["content"]["parts"];
+        assert_eq!(kept[1]["thoughtSignature"], "CtEBsig-on-first-call");
+        assert_eq!(kept[2]["functionCall"]["name"], "list_dir");
+    }
+}
+
+#[test]
+fn a_calls_signature_goes_back_on_that_call() {
+    let results = || {
+        message(
+            Role::Tool,
+            vec![
+                result("fc-a", "fn main() {}", false),
+                result("fc-b", "no folder", true),
+            ],
+        )
+    };
+    let (events, decoder) = decode("function_calls.sse");
+    let mut asked = vec![Part::text("Let me look.")];
+    asked.extend(opaque_of(&events).into_iter().cloned().map(Part::Opaque));
+    asked.extend([
+        call("fc-a", "read_file", r#"{"path":"main.rs"}"#),
+        call("fc-b", "list_dir", "{}"),
+    ]);
+    // A worker keeps the parts; a chat keeps the whole stored turn.
+    let worker = request(
+        "gemini-3-test",
+        vec![message(Role::Assistant, asked), results()],
+    );
+    let mut chat = worker.clone();
+    let id = chat.view.messages[0].source_id;
+    chat.raw_payloads.insert(id, decoder.raw_payload());
+
+    for body in [build_body(&worker), build_body(&chat)] {
+        let sent = parts(&body, 0);
+        assert_eq!(sent.len(), 3, "each call once: {sent:#?}");
+        assert_eq!(sent[0]["text"], "Let me look.");
+        assert_eq!(sent[1]["functionCall"]["id"], "fc-a");
+        assert_eq!(sent[1]["thoughtSignature"], "CtEBsig-on-first-call");
+        assert_eq!(sent[2]["functionCall"]["id"], "fc-b");
+        assert!(sent[2].get("thoughtSignature").is_none());
+
+        // Both results in one message, each naming its function.
+        assert_eq!(body["contents"][1]["role"], "user");
+        let back = parts(&body, 1);
+        assert_eq!(
+            back[0]["functionResponse"],
+            serde_json::json!({"id": "fc-a", "name": "read_file", "response": {"output": "fn main() {}"}})
+        );
+        assert_eq!(
+            back[1]["functionResponse"],
+            serde_json::json!({"id": "fc-b", "name": "list_dir", "response": {"error": "no folder"}})
+        );
+    }
+    let tool = &build_body(&worker)["tools"][0]["functionDeclarations"][0];
+    assert_eq!(tool["name"], "read_file");
+    // Whole JSON Schemas, as tool servers send them; `parameters` takes a subset.
+    assert_eq!(tool["parametersJsonSchema"]["additionalProperties"], false);
+    assert!(tool.get("parameters").is_none());
+}
+
+#[test]
+fn a_call_whose_signature_is_gone_is_still_accepted() {
+    // History summarised, or from another provider. Gemini 3 and later refuse
+    // a call without a signature, and document this value for such calls.
+    let asked = vec![
+        call("x", "read_file", r#"{"path":"a"}"#),
+        call("y", "read_file", r#"{"path":"b"}"#),
+    ];
+    let of = |model: &str| {
+        parts(
+            &build_body(&request(
+                model,
+                vec![message(Role::Assistant, asked.clone())],
+            )),
+            0,
+        )
+    };
+    let sent = of("gemini-3-test");
+    assert_eq!(
+        sent[0]["thoughtSignature"],
+        "skip_thought_signature_validator"
+    );
+    assert!(sent[1].get("thoughtSignature").is_none(), "the first only");
+    assert!(of("gemini-2.5-flash")[0].get("thoughtSignature").is_none());
+}
+
+#[test]
+fn a_call_that_came_without_an_id_goes_back_without_one() {
+    // Gemini 2.5 pairs results by name and order.
+    let body = r#"data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a"}}},{"functionCall":{"name":"read_file","args":{"path":"b"}}}]},"finishReason":"STOP"}],"modelVersion":"gemini-2.5-flash"}
+
+"#;
+    let mut decoder = GeminiDecoder::new(BackendId::new("gemini"), "gemini-2.5-flash");
+    let events = decode_body(body, &mut decoder, usize::MAX);
+    let calls = calls_of(&events);
+    assert_eq!(calls.len(), 2);
+    assert_ne!(calls[0].0, calls[1].0, "told apart here");
+
+    let asked = calls
+        .iter()
+        .map(|(id, name, args)| call(id, name.unwrap(), args))
+        .collect();
+    let answers = calls
+        .iter()
+        .map(|(id, ..)| result(id, "text", false))
+        .collect();
+    let body = build_body(&request(
+        "gemini-2.5-flash",
+        vec![
+            message(Role::Assistant, asked),
+            message(Role::Tool, answers),
+        ],
+    ));
+    assert!(parts(&body, 0)[1]["functionCall"].get("id").is_none());
+    let back = &parts(&body, 1)[1]["functionResponse"];
+    assert!(
+        back.get("id").is_none() && back["name"] == "read_file",
+        "{back}"
+    );
+}
+
+#[test]
+fn a_call_gemini_could_not_finish_is_an_error_not_a_silent_end() {
+    let body = r#"data: {"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL","finishMessage":"Malformed function call: read_file("}]}
+
+"#;
+    let mut decoder = GeminiDecoder::new(BackendId::new("gemini"), "gemini-3-test");
+    let events = decode_body(body, &mut decoder, usize::MAX);
+    assert!(
+        matches!(events.last(), Some(BackendEvent::Error(e)) if e.to_string().contains("MALFORMED_FUNCTION_CALL")),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn thinking_is_asked_for_in_the_words_each_generation_takes() {
+    let config = |model: &str, thinking: ThinkingMode| {
+        let mut req = request(model, vec![message(Role::User, vec![Part::text("hi")])]);
+        req.thinking = thinking;
+        build_body(&req)["generationConfig"]
+            .get("thinkingConfig")
+            .cloned()
+    };
+    let budget = |budget_tokens| ThinkingMode::Enabled { budget_tokens };
+    // Only these can turn it off; the rest refuse, so they are not asked to.
+    let off = Some(serde_json::json!({"thinkingBudget": 0}));
+    assert_eq!(config("gemini-2.5-flash", ThinkingMode::Off), off);
+    assert_eq!(config("gemini-2.5-flash-lite", ThinkingMode::Off), off);
+    for model in [
+        "gemini-2.5-pro",
+        "gemini-3-pro",
+        "gemini-2.0-flash",
+        "gemma-4",
+    ] {
+        assert_eq!(config(model, ThinkingMode::Off), None, "{model}");
+    }
+    // From Gemini 3 on it is a level, not a budget.
+    assert_eq!(
+        config("gemini-3-pro", ThinkingMode::Adaptive),
+        Some(serde_json::json!({"includeThoughts": true}))
+    );
+    assert_eq!(
+        config("gemini-3-pro", budget(1024)),
+        Some(serde_json::json!({"includeThoughts": true, "thinkingLevel": "low"}))
+    );
+    assert_eq!(
+        config("gemini-3-pro", budget(16_384)).unwrap()["thinkingLevel"],
+        "high"
+    );
+    assert_eq!(
+        config("gemini-2.5-pro", budget(1024)).unwrap()["thinkingBudget"],
+        1024
+    );
+}

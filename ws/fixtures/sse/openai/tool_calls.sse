@@ -1,0 +1,27 @@
+event: response.created
+data: {"type":"response.created","response":{"id":"resp_5","object":"response","model":"gpt-test-2026","status":"in_progress","output":[]}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":0,"item":{"id":"rs_5","type":"reasoning","summary":[],"encrypted_content":"gAAAAABtool-reasoning"}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":1,"item":{"id":"fc_5","type":"function_call","status":"in_progress","arguments":"","call_id":"call_5","name":"read_file"}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","item_id":"fc_5","output_index":1,"delta":"{\"path\":"}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","item_id":"fc_5","output_index":1,"delta":"\"main.rs\"}"}
+
+event: response.function_call_arguments.done
+data: {"type":"response.function_call_arguments.done","item_id":"fc_5","output_index":1,"arguments":"{\"path\":\"main.rs\"}"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":1,"item":{"id":"fc_5","type":"function_call","status":"completed","arguments":"{\"path\":\"main.rs\"}","call_id":"call_5","name":"read_file"}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":2,"item":{"id":"fc_6","type":"function_call","status":"completed","arguments":"{}","call_id":"call_6","name":"list_dir"}}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_5","model":"gpt-test-2026","status":"completed","output":[{"id":"rs_5","type":"reasoning","summary":[],"encrypted_content":"gAAAAABtool-reasoning"},{"id":"fc_5","type":"function_call","status":"completed","arguments":"{\"path\":\"main.rs\"}","call_id":"call_5","name":"read_file"},{"id":"fc_6","type":"function_call","status":"completed","arguments":"{}","call_id":"call_6","name":"list_dir"}],"usage":{"input_tokens":40,"output_tokens":25}}}
+

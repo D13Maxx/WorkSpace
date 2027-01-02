@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "r
 import { ToolArgs } from "./components/ToolArgs";
 import { AgentView } from "./components/AgentView";
 import { latestWorkers, retryReason, teamChat } from "./agents";
-import { gone, goneFromTeam } from "./models";
+import { gone, goneFromTeam, modelKey } from "./models";
 import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, ask, claudeFirst, pickFolder, preferredModel, rememberModel, type BoardEntry, type ContextView, type HelperLog, type ModelOption, type TeamLine, type Thread, type TurnEvent, type UsageLine } from "./api";
@@ -11,11 +11,11 @@ import { Composer } from "./components/Composer";
 import { ChatUsage } from "./components/Usage";
 import { MessageList } from "./components/MessageList";
 import { Inspector } from "./components/Inspector";
-import { Settings } from "./components/Settings";
+import { ModelGroups, Settings } from "./components/Settings";
 import { PrefillProgress } from "./components/PrefillProgress";
 import { Explorer, baseName, type OpenFile } from "./components/Explorer";
 import { GraphDialog } from "./components/GraphDialog";
-import { FileViewer, moveDrafts } from "./components/FileViewer";
+import { FileViewer, moveDrafts, unsavedFiles } from "./components/FileViewer";
 import { Changes, Search } from "./components/SidePanel";
 import { ActivityBar, type LeftView } from "./components/ActivityBar";
 import { TopBar } from "./components/TopBar";
@@ -23,6 +23,7 @@ import { TabBar, tabKey } from "./components/TabBar";
 import { RunPanel, type RunTask } from "./components/RunPanel";
 import { DebugPanel } from "./components/DebugPanel";
 import { setFileOpener, stopLanguageServers } from "./lsp";
+import { absolute, relativeTo } from "./paths";
 import { Finder, type Command } from "./components/Finder";
 import { TerminalPanel } from "./components/TerminalPanel";
 import { gitChanged, lineBlameEnabled, setLineBlameEnabled } from "./git";
@@ -67,16 +68,34 @@ function writePref(key: string, value: string) {
 
 const ANTHROPIC = "anthropic";
 
+/** What a chat shows of a running turn when the turn is another chat's. */
+const NOTHING_LIVE: {
+  helpers: Record<string, HelperLog>;
+  results: Record<string, boolean>;
+  team: TeamLine[];
+  questions: { callId: string; text: string }[];
+} = { helpers: {}, results: {}, team: [], questions: [] };
+
 export default function App() {
   const [conversations, setConversations] = useState<Awaited<ReturnType<typeof api.listConversations>>>([]);
   const [active, setActive] = useState<string | null>(null);
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const [thread, setThread] = useState<Thread | null>(null);
   const [models, setModels] = useState<ModelOption[]>([]);
   const modelNames = useMemo(() => new Map(models.map((m) => [m.model_id, m.display_name])), [models]);
+  const chatOnly = !!thread && models.find((m) => modelKey(m) === modelKey(thread))?.tools === false;
 
   // While a turn streams, the reply lives here rather than in `thread`: the
   // message row does not exist until it completes.
   const [streaming, setStreaming] = useState<string | null>(null);
+  const busy = streaming !== null;
+  // The chat that is working, or worked last: all the live state below is its
+  // own, and another chat opened meanwhile must not show it.
+  const [turnChat, setTurnChat] = useState<string | null>(null);
+  const here = turnChat === active;
+  // One agent works at a time. Set before the first wait, so two quick clicks on Build start one.
+  const running = useRef(false);
   const [reasoning, setReasoning] = useState("");
   const [status, setStatus] = useState<string | null>(null);
   // Helpers' work as it streams in; the saved logs replace it once they finish.
@@ -86,11 +105,6 @@ export default function App() {
   // Team chat lines streamed this turn; each is saved too, under the same id.
   const [liveTeam, setLiveTeam] = useState<TeamLine[]>([]);
   const [agentsOpen, setAgentsOpen] = useState(false);
-  const helperLogs = useMemo(() => {
-    const logs = new Map(Object.entries(liveHelpers));
-    for (const log of thread?.helpers ?? []) logs.set(log.dispatch, log);
-    return logs;
-  }, [liveHelpers, thread]);
   // Local engine only: how much of the prompt has been read so far.
   const [prefill, setPrefill] = useState<{
     reused: number;
@@ -119,6 +133,12 @@ export default function App() {
     void api.answerQuestion(callId, text);
     setQuestions((q) => q.filter((x) => x.callId !== callId));
   };
+  const live = here ? { helpers: liveHelpers, results: liveResults, team: liveTeam, questions } : NOTHING_LIVE;
+  const helperLogs = useMemo(() => {
+    const logs = new Map(Object.entries(live.helpers));
+    for (const log of thread?.helpers ?? []) logs.set(log.dispatch, log);
+    return logs;
+  }, [live.helpers, thread]);
 
   const [inspecting, setInspecting] = useState<string | null>(null);
   const [inspectorView, setInspectorView] = useState<ContextView | null>(null);
@@ -240,10 +260,11 @@ export default function App() {
   const clampSide = (w: number) =>
     Math.round(Math.max(MIN_SIDE, Math.min(window.innerWidth - chatWidth - MIN_EDITOR, w)));
 
-  // The agent's file tools act on whatever is open here.
+  // The agent's file tools act on whatever is open here. Not while it works:
+  // its next write would land in the folder the user just looked at.
   useEffect(() => {
-    void api.setWorkspace(project || null, openFile?.path ?? null);
-  }, [project, openFile]);
+    if (!busy) void api.setWorkspace(project || null, openFile?.path ?? null);
+  }, [project, openFile, busy]);
 
   // Blueprint windows reload what the agent or a run changed, as this window does.
   useEffect(() => {
@@ -346,33 +367,36 @@ export default function App() {
     setFocus(f);
   };
 
-  const busy = streaming !== null;
   // A worker's report reaches the team chat before its batch's results do.
   // A worker is done when its report lands: in a coordinated turn its
   // dispatch's tool result only says it started.
   const finished = useMemo(() => {
-    const out: Record<string, boolean | null> = { ...liveResults };
-    for (const l of [...(thread?.team ?? []), ...liveTeam]) {
+    const out: Record<string, boolean | null> = { ...live.results };
+    for (const l of [...(thread?.team ?? []), ...live.team]) {
       if (l.what === "brief") out[l.dispatch] = null;
     }
-    for (const l of [...(thread?.team ?? []), ...liveTeam]) {
+    for (const l of [...(thread?.team ?? []), ...live.team]) {
       if (l.what === "report" || l.what === "failed") out[l.dispatch] = l.what === "failed";
     }
     return out;
-  }, [thread, liveTeam, liveResults]);
+  }, [thread, live.team, live.results]);
   const workers = useMemo(
-    () => latestWorkers(thread, helperLogs, finished, approvals, busy),
-    [thread, helperLogs, finished, approvals, busy],
+    () => latestWorkers(thread, helperLogs, finished, approvals, busy && here),
+    [thread, helperLogs, finished, approvals, busy, here],
   );
-  const needYou = workers.filter((w) => w.status === "needs-you").length + questions.length;
-  const team = useMemo(() => teamChat(thread?.team ?? [], liveTeam, workers), [thread, liveTeam, workers]);
+  const needYou = workers.filter((w) => w.status === "needs-you").length + live.questions.length;
+  const team = useMemo(() => teamChat(thread?.team ?? [], live.team, workers), [thread, live.team, workers]);
   // The team's shared board, read again whenever a write shows in the chat.
   const boardWrites = team.filter((m) => m.what === "board").length;
   const [teamBoard, setTeamBoard] = useState<BoardEntry[]>([]);
   // What the open chat has used and cost, read again after each reply.
   const [usage, setUsage] = useState<{ conversation: string; lines: UsageLine[] } | null>(null);
   const refreshUsage = useCallback(
-    (conversation: string) => api.chatUsage(conversation).then((lines) => setUsage({ conversation, lines }), () => setUsage(null)),
+    (conversation: string) =>
+      api.chatUsage(conversation).then(
+        (lines) => activeRef.current === conversation && setUsage({ conversation, lines }),
+        () => setUsage(null),
+      ),
     [],
   );
   useEffect(() => {
@@ -487,7 +511,9 @@ export default function App() {
 
   const refreshThread = useCallback(async (id: string) => {
     try {
-      setThread(await api.loadThread(id));
+      const loaded = await api.loadThread(id);
+      // A working chat reloads at every step; only the open one may show.
+      if (activeRef.current === id) setThread(loaded);
     } catch (e) {
       setError(String(e));
     }
@@ -505,7 +531,7 @@ export default function App() {
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [thread?.messages.length, streaming]);
+  }, [thread?.messages.length, here && streaming]);
 
   useEffect(() => {
     if (!inspecting) {
@@ -518,6 +544,9 @@ export default function App() {
   /** Shared handler for both send and regenerate. */
   const consume = useCallback(
     async (conversation: string, run: (onEvent: (e: TurnEvent) => void) => Promise<void>) => {
+      running.current = true;
+      const fail = (e: string) => setError(activeRef.current === conversation ? e : `Another chat stopped: ${e}`);
+      setTurnChat(conversation);
       setStreaming("");
       setReasoning("");
       setError(null);
@@ -625,7 +654,7 @@ export default function App() {
               setPaused({ conversation, rounds: event.rounds });
               break;
             case "failed":
-              setError(event.error);
+              fail(event.error);
               break;
             default:
               break;
@@ -633,8 +662,9 @@ export default function App() {
         });
       } catch (e) {
         // A pause ends the turn too, but its banner says so.
-        if (!outOfRounds) setError(String(e));
+        if (!outOfRounds) fail(String(e));
       } finally {
+        running.current = false;
         setStreaming(null);
         setReasoning("");
         setStatus(null);
@@ -689,8 +719,8 @@ export default function App() {
   );
 
   const onStop = useCallback(() => {
-    if (active) void api.cancelTurn(active);
-  }, [active]);
+    if (turnChat) void api.cancelTurn(turnChat);
+  }, [turnChat]);
 
   const onNewConversation = useCallback(async () => {
     const model = preferredModel(models, (m) => m[0]);
@@ -707,7 +737,22 @@ export default function App() {
    *  model last picked (or a Claude when `claude`, which /understand needs).
    *  With `coordinate`, the agent leads a team. */
   const startAgent = async (folder: string, file: string | null, title: string, message: string, { claude = false, coordinate = false } = {}) => {
-    const model = claude ? claudeFirst(models) : preferredModel(models, claudeFirst);
+    // Without tools it could only talk about the work.
+    const able = models.filter((m) => m.tools);
+    if (models.length && !able.length) {
+      const yes = await ask("This needs a model that can work on files, and yours can only chat here. Add a key for Anthropic, OpenAI or Gemini, or an endpoint such as OpenRouter.\n\nOpen Settings to add one?");
+      return setShowSettings(yes);
+    }
+    if (running.current) {
+      if (busy) setActive(turnChat);
+      setShowChats(false);
+      return setError("An agent is already working in this chat. Start this once it is done, or stop it first.");
+    }
+    running.current = true;
+    // On screen too: the agent works in the folder that shows, and the next message does as well.
+    addFolder(folder);
+    if (openFile?.root !== folder) setOpenFile(null);
+    const model = claude ? claudeFirst(able) : preferredModel(able, claudeFirst);
     try {
       const id = await api.createConversation(
         title,
@@ -721,37 +766,30 @@ export default function App() {
       await api.setWorkspace(folder, file);
       await consume(id, (onEvent) => api.sendMessage(id, message, onEvent, coordinate));
     } catch (e) {
+      running.current = false;
       setError(String(e));
     }
   };
 
-  // Closing this window closes Workspace, blueprint windows too: ask about unsaved ones first.
+  // Closing this window closes Workspace, blueprint windows too: ask about unsaved work first.
   useEffect(() => {
     const off = getCurrentWindow().onCloseRequested(async (e) => {
-      // Agents working: hide to the tray so they finish; it quits once they do.
-      if (await api.hideIfWorking().catch(() => false)) {
+      const unsaved = unsavedFiles();
+      const n = await api.unsavedBlueprints().catch(() => 0);
+      if (n) unsaved.push(n === 1 ? "a blueprint" : `${n} blueprints`);
+      // Before hiding too: once the agents finish, it quits without coming back.
+      if (unsaved.length && !(await ask(`These have unsaved changes, which closing Workspace loses:\n\n${unsaved.map((u) => `• ${u}`).join("\n")}\n\nClose anyway?`))) {
         e.preventDefault();
         return;
       }
-      const n = await api.unsavedBlueprints().catch(() => 0);
-      const what = n === 1 ? "A blueprint has" : `${n} blueprints have`;
-      if (n && !(await ask(`${what} unsaved changes. Close Workspace anyway?`))) e.preventDefault();
+      // Agents working: hide to the tray so they finish; it quits once they do.
+      if (await api.hideIfWorking().catch(() => false)) e.preventDefault();
     });
     return () => void off.then((f) => f());
   }, []);
 
   // Show `root` on the left: in the open folder holding it, or as a folder of its own.
-  const showFolder = (root: string) => {
-    const at = root.replace(/[\\/]+$/, "").toLowerCase();
-    setFolders((fs) =>
-      fs.some((f) => {
-        const r = f.replace(/[\\/]+$/, "").toLowerCase();
-        return at === r || at.startsWith(r + "\\");
-      })
-        ? fs
-        : [...fs, root],
-    );
-  };
+  const showFolder = (root: string) => setFolders((fs) => (fs.some((f) => relativeTo(f, root) !== null) ? fs : [...fs, root]));
 
   // A blueprint part's code, or a file Windows opened Workspace with.
   const openCode = (payload: { root: string; path: string }) => {
@@ -760,7 +798,7 @@ export default function App() {
     // shortcut: a folder already inside an open one shows again as its own root; expand it in place once the tree can be driven from here.
     api
       .listDir(payload.root, payload.path)
-      .then(() => addFolder(`${payload.root.replace(/[\\/]+$/, "")}\\${payload.path.replace(/\//g, "\\")}`))
+      .then(() => addFolder(absolute(payload.root, payload.path)))
       .catch(() => {
         showFolder(payload.root);
         openAnyRef.current(payload);
@@ -812,8 +850,6 @@ export default function App() {
    *  with a Claude model, which is what the pipeline needs. */
   const startUnderstand = (folder: string) => {
     setGraphFor(null);
-    addFolder(folder);
-    setOpenFile(null);
     void startAgent(folder, null, `Knowledge graph: ${baseName(folder)}`, "/understand", { claude: true });
   };
 
@@ -934,14 +970,14 @@ export default function App() {
         {agentsOpen && (
           <AgentView
             workers={workers}
-            busy={busy}
+            busy={busy && here}
             team={team}
             board={teamBoard}
             usage={usageLines}
-            questions={questions}
+            questions={live.questions}
             onReply={reply}
             onNote={
-              busy && active
+              busy && here && active
                 ? async (text) => {
                     const line = await api.teamNote(active, text);
                     setLiveTeam((lines) => [...lines, line]);
@@ -1123,31 +1159,12 @@ export default function App() {
                 <option value={`${thread.backend}/${thread.model_id}`}>
                   {modelNames.get(thread.model_id) ?? thread.model_id}
                   {gone(models, thread) ? " (not available now)" : ""}
+                  {chatOnly ? " (chat only)" : ""}
                 </option>
-                {Object.entries(
-                  models
-                    .filter(
-                      (m) =>
-                        `${m.backend}/${m.model_id}` !==
-                        `${thread.backend}/${thread.model_id}`,
-                    )
-                    .reduce<Record<string, ModelOption[]>>((groups, m) => {
-                      (groups[m.backend] ??= []).push(m);
-                      return groups;
-                    }, {}),
-                ).map(([backend, group]) => (
-                  <optgroup key={backend} label={backend}>
-                    {group.map((m) => (
-                      <option
-                        key={`${m.backend}/${m.model_id}`}
-                        value={`${m.backend}/${m.model_id}`}
-                      >
-                        {m.display_name}
-                        {m.unprofiled ? " (unprofiled)" : ""}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))}
+                <ModelGroups
+                  models={models.filter((m) => modelKey(m) !== modelKey(thread))}
+                  suffix={(m) => (m.unprofiled ? " (unprofiled)" : "")}
+                />
               </select>
             </header>
             <ChatUsage lines={usageLines} modelNames={modelNames} />
@@ -1156,7 +1173,7 @@ export default function App() {
               messages={thread.messages}
               modelNames={modelNames}
               helpers={helperLogs}
-              streaming={streaming}
+              streaming={here ? streaming : null}
               streamingReasoning={reasoning}
               onRegenerate={onRegenerate}
               onInspect={setInspecting}
@@ -1174,7 +1191,18 @@ export default function App() {
             />
             <div ref={bottomRef} />
 
-            {prefill && (
+            {busy && !here && (
+              <div className="status-banner resume-banner" role="status">
+                <span>
+                  {conversations.find((c) => c.id === turnChat)?.title ?? "Another chat"} is working
+                  {approvals.length + questions.length > 0 ? " and needs you" : ""}.
+                </span>
+                <button className="primary" onClick={() => setActive(turnChat)}>
+                  Open it
+                </button>
+              </div>
+            )}
+            {here && prefill && (
               <PrefillProgress
                 reusedTokens={prefill.reused}
                 doneTokens={prefill.done}
@@ -1182,8 +1210,8 @@ export default function App() {
                 startedAt={prefill.startedAt}
               />
             )}
-            {status && <div className="status-banner">{status}</div>}
-            {approval && (
+            {here && status && <div className="status-banner">{status}</div>}
+            {here && approval && (
               <div className="approval" role="alertdialog" aria-label="Approve tool call">
                 <p>
                   The model wants to run <code>{approval.name}</code>:
@@ -1239,6 +1267,7 @@ export default function App() {
               onSend={onSend}
               onStop={onStop}
               busy={busy}
+              chatOnly={chatOnly}
               badPicks={badPicks}
               onFixPicks={() => setShowSettings(true)}
             />

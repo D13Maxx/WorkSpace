@@ -40,7 +40,10 @@ pub(crate) fn run(
 ) -> Result<String, String> {
     let program = crate::find(&["git"]).ok_or("git is not installed or not on PATH")?;
     let mut cmd = Command::new(program);
-    cmd.args(args)
+    // Files an agent wrote can make a plain folder look like a repository, whose
+    // config names programs git runs. Only a real `.git` counts.
+    cmd.args(["-c", "safe.bareRepository=explicit"])
+        .args(args)
         .envs(env.iter().copied())
         .current_dir(root.trim())
         .stdin(if input.is_some() {
@@ -64,15 +67,31 @@ pub(crate) fn run(
     }
 }
 
+/// [`run`] without the project's hooks, for what Workspace does by itself.
+/// Hooks are the user's checks for their own commits, and with
+/// `core.hooksPath` in the project an agent could have written them. Even
+/// looking at changes runs one, when git updates its index.
+pub(crate) fn run_without_hooks(
+    root: &str,
+    args: &[&str],
+    input: Option<&[u8]>,
+    env: &[(&str, &str)],
+) -> Result<String, String> {
+    let args = [&["-c", "core.hooksPath=/dev/null"], args].concat();
+    run(root, &args, input, env)
+}
+
 /// Files that differ from the last commit, with untracked ones, by path.
 ///
 /// # Errors
 /// Fails if `root` is not in a git repository or git cannot run.
 pub fn status(root: &str) -> Result<Vec<Change>, String> {
     // -z: NUL-separated and unquoted, so odd file names survive.
-    let out = git(
+    let out = run_without_hooks(
         root,
         &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        None,
+        &[],
     )?;
     let mut parts = out.split('\0').filter(|p| !p.is_empty());
     let mut changes = Vec::new();
@@ -110,7 +129,8 @@ pub fn diff(root: &str, path: &str) -> Result<String, String> {
     let tracked = git(root, &["ls-files", "--error-unmatch", "--", path]).is_ok();
     let mut text = if tracked {
         // shortcut: a repo with no commits has no HEAD, so it shows only unstaged changes.
-        git(root, &["diff", "HEAD", "--", path]).or_else(|_| git(root, &["diff", "--", path]))?
+        run_without_hooks(root, &["diff", "HEAD", "--", path], None, &[])
+            .or_else(|_| run_without_hooks(root, &["diff", "--", path], None, &[]))?
     } else {
         let body = crate::files::read_text(root, path)?;
         let lines: String = body.lines().map(|l| format!("+{l}\n")).collect();
@@ -818,5 +838,63 @@ mod tests {
         );
         assert!(blamed[1].time > 0);
         assert!(commit(root, "nothing staged").is_err());
+    }
+
+    /// Workspace asks for the status by itself, often: that must not run a
+    /// hook an agent may have written among the project's files.
+    #[test]
+    fn looking_at_changes_runs_no_hook() {
+        if crate::find(&["git"]).is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "one\n").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "core.hooksPath", "hooks"],
+            &["add", "a.txt"],
+        ] {
+            git(root, args).unwrap();
+        }
+        crate::write_hook(&dir.path().join("hooks/post-index-change"));
+        for look in [
+            (|root| status(root).map(drop)) as fn(&str) -> Result<(), String>,
+            |root| diff(root, "a.txt").map(drop),
+        ] {
+            // A new time on the same text: git notes it in its index.
+            let time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+            let open = std::fs::File::options().write(true).open(&file).unwrap();
+            open.set_modified(time).unwrap();
+            drop(open);
+            look(root).unwrap();
+            assert!(!dir.path().join("ran").exists(), "the hook ran");
+        }
+    }
+
+    /// A folder holding files named like a repository's insides counts as one
+    /// to git, and its config can name programs to run.
+    #[test]
+    fn files_shaped_like_a_repository_run_nothing() {
+        if crate::find(&["git"]).is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let config = format!(
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = {}\n\tfsmonitor = \"echo > ran; false\"\n",
+            root.replace('\\', "/")
+        );
+        for (path, text) in [
+            ("HEAD", "ref: refs/heads/main\n"),
+            ("config", &config),
+            ("objects/keep", ""),
+            ("refs/keep", ""),
+        ] {
+            crate::files::write_text(root, path, text).unwrap();
+        }
+        let _ = status(root);
+        assert!(!dir.path().join("ran").exists(), "its command ran");
     }
 }

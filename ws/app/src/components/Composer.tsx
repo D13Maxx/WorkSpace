@@ -5,14 +5,17 @@ interface Props {
   onSend: (text: string, coordinate: boolean) => void;
   onStop: () => void;
   busy: boolean;
+  /** The chat's model cannot use tools through its connection. */
+  chatOnly: boolean;
   /** The team's picked models that can no longer be used. */
   badPicks: string[];
   onFixPicks: () => void;
 }
 
-export function Composer({ onSend, onStop, busy, badPicks, onFixPicks }: Props) {
+export function Composer({ onSend, onStop, busy, chatOnly, badPicks, onFixPicks }: Props) {
   const [text, setText] = useState("");
-  const [coordinate, setCoordinate] = useState(false);
+  const [ticked, setCoordinate] = useState(false);
+  const coordinate = ticked && !chatOnly;
 
   // With Coordinate on, an empty message carries on with the saved plan.
   const canSend = !!text.trim() || coordinate;
@@ -42,6 +45,12 @@ export function Composer({ onSend, onStop, busy, badPicks, onFixPicks }: Props) 
 
   return (
     <>
+      {chatOnly && (
+        <div className="status-banner" role="status">
+          This model can only chat here: it cannot read or change files, or run commands. For that, pick a Claude, GPT or Gemini model, or one
+          from an endpoint such as OpenRouter.
+        </div>
+      )}
       {coordinate && badPicks.length > 0 && (
         <div className="warn-block composer-warning" role="status">
           Workers on these models will fail, as their provider no longer offers them: {badPicks.join(", ")}.{" "}
@@ -62,7 +71,7 @@ export function Composer({ onSend, onStop, busy, badPicks, onFixPicks }: Props) 
             className="coordinate-toggle"
             title="The model plans the task in .ws/plan.md, sends workers to do the parts side by side, checks their work and keeps the plan up to date"
           >
-            <input type="checkbox" checked={coordinate} onChange={(e) => setCoordinate(e.target.checked)} />
+            <input type="checkbox" checked={coordinate} disabled={chatOnly} onChange={(e) => setCoordinate(e.target.checked)} />
             Coordinate
           </label>
           {busy ? (

@@ -68,8 +68,9 @@ cargo test -p ws-providers --features live-tests
 ```
 
 The frontend's own tests (the Workshop's model and parts builder, the Markdown
-sanitizer, fuzzy finding, language-server edits, the keymap, debugger stops and
-the agent view's worker statuses) run with:
+sanitizer, fuzzy finding, language-server edits, the keymap, debugger stops,
+the agent view's worker statuses and the main window itself, with Rust's side
+faked) run with:
 
 ```bash
 cd ws/app

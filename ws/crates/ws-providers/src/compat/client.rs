@@ -157,7 +157,7 @@ impl ChatBackend for CompatBackend {
     /// Chat Completions takes `tools`; a server or model that cannot use
     /// them answers with an error (OpenRouter's tool-less models are left out
     /// of the list for that reason).
-    fn supports_tools(&self) -> bool {
+    fn supports_tools(&self, _model: &ModelRef) -> bool {
         true
     }
 

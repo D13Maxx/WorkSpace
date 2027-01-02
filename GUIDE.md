@@ -15,12 +15,15 @@ set, but cannot read one back.
 
 To add an OpenAI-compatible endpoint (a local llama.cpp, vLLM, a gateway), use
 **Settings → OpenAI-compatible endpoints**: give it an id, a display
-name and a base URL. It is wired up on the next launch. Reasoning from such a
+name and a base URL. The id cannot be one Workspace uses itself, such as
+`local` or `github`. It is wired up on the next launch. Reasoning from such a
 server is shown but never replayed -- the protocol has nothing signed to send
 back.
-The agent's tools (reading and writing files, running commands) work through
-these endpoints too, so Build with agent can use a model on OpenRouter or Groq;
-the OpenAI (Responses) and Gemini connections still only chat.
+The agent's tools (reading and writing files, running commands) work with
+Anthropic, OpenAI and Gemini models and through these endpoints, so Build with
+agent can use any of them. Local models, and Gemma on a Gemini key, only chat.
+The picker marks those **(chat only)**, Coordinate is off for them, and a build
+uses another model, or asks you to add one.
 
 For OpenRouter, the base URL is `https://openrouter.ai/api/v1`; for Groq,
 `https://api.groq.com/openai/v1`. Each key goes under the id you gave it. A gateway that says what each model supports (as
@@ -69,7 +72,9 @@ hands parts of the task to workers that run side by side. In a git project the
 whole team works in one copy of it, so each worker sees the others' changes;
 when the run ends they are saved on one branch, and a worker's card in the
 chat shows them with **Merge into my files** and **Discard**. Your files
-change only when you merge. With Coordinate on, sending an empty message
+change only when you merge. If you changed the same lines meanwhile, commit
+your changes first: the merge then keeps both versions in the file, marked, and
+names the files to look at. With Coordinate on, sending an empty message
 carries on with the saved plan.
 
 **Long jobs pause; they do not fail.** The model you chat with gets 80 rounds of
@@ -279,7 +284,8 @@ folder picker, then for a name.
 
 Code (and config) files and Markdown open in the editor in the middle pane;
 Ctrl+S saves, and the agent can change the same files (the view reloads when
-it does, unless you have unsaved changes). Plain text (`.txt`, `.log`) opens
+it does, unless you have unsaved changes). Closing Workspace asks first if
+any file has unsaved changes, and names them. Plain text (`.txt`, `.log`) opens
 too. Other files (PDFs, Word, images…) are left out of the tree, since they do
 not open in Workspace.
 
@@ -293,7 +299,10 @@ The agent has its own tools for the open folder: `list_dir`, `search_files`, `re
 `write_file`, `edit_file`, `run_command`, and `get_open_file` (so "fix this
 file" works). Writes show as diffs with Undo. Commands ask first, unless
 **Settings → Approval rules** lists them; changes made by commands cannot be
-undone from the chat.
+undone from the chat. **Stop** ends a command with every program it started;
+of a very long output the model gets the start and the end. The agent stays in the folder that was open when you sent
+the message, whatever you open while it works, and none of its edits can touch
+git's own files (`.git`).
 
 ## Git and GitHub
 
@@ -561,9 +570,8 @@ that puts the file back byte for byte; a script that edits several files shows
 each with its own Undo. Undo refuses if the file has changed again since,
 rather than discard that change. Diffs need `--project` in the server's args,
 as above; with `--project-from-cwd` the app cannot tell which file was
-edited. Tool calling works with Anthropic models
-and OpenAI-compatible endpoints (OpenRouter, Groq…); the OpenAI (Responses) and
-Gemini adapters still flatten tool history to text.
+edited. Tool calling works with every model the picker does not mark **(chat
+only)**.
 
 ## Skills
 

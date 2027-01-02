@@ -10,8 +10,9 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{LazyLock, Mutex};
 
 /// The last of a program's stderr kept, to say why it stopped.
@@ -92,7 +93,10 @@ fn write_frame(w: &mut impl Write, text: &str) -> std::io::Result<()> {
 }
 
 struct Live {
-    stdin: ChildStdin,
+    /// What to write to the program. A thread of its own does, as a program
+    /// busy with something else can leave its input unread for a while.
+    // shortcut: no limit on what waits; add one if a stuck server's memory ever shows.
+    to: Sender<String>,
     child: Child,
 }
 
@@ -116,15 +120,24 @@ pub fn start(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("could not start {:?}: {e}", cmd.get_program()))?;
-    let (Some(stdin), Some(stdout), Some(stderr)) =
+    let (Some(mut stdin), Some(stdout), Some(stderr)) =
         (child.stdin.take(), child.stdout.take(), child.stderr.take())
     else {
         return Err("the program's pipes were not available".to_owned());
     };
     let id = NEXT.fetch_add(1, Ordering::SeqCst);
+    let (to, messages) = std::sync::mpsc::channel::<String>();
     LIVE.lock()
         .map_err(|_| "bridge unavailable")?
-        .insert(id, Live { stdin, child });
+        .insert(id, Live { to, child });
+    std::thread::spawn(move || {
+        // Ends when the program does, or is stopped.
+        while let Ok(text) = messages.recv() {
+            if write_frame(&mut stdin, &text).is_err() {
+                break;
+            }
+        }
+    });
 
     let tail = std::sync::Arc::new(Mutex::new(String::new()));
     let keep = tail.clone();
@@ -164,16 +177,16 @@ pub fn start(
     Ok(id)
 }
 
-/// Send one JSON message to the program behind `id`.
+/// Send one JSON message to the program behind `id`, without waiting for it
+/// to be read.
 ///
 /// # Errors
 /// The program has ended or its input is closed.
 pub fn send(id: u64, text: &str) -> Result<(), String> {
-    let mut live = LIVE.lock().map_err(|_| "bridge unavailable")?;
-    let l = live
-        .get_mut(&id)
-        .ok_or("that program is no longer running")?;
-    write_frame(&mut l.stdin, text).map_err(|e| e.to_string())
+    let live = LIVE.lock().map_err(|_| "bridge unavailable")?;
+    live.get(&id)
+        .and_then(|l| l.to.send(text.to_owned()).ok())
+        .ok_or_else(|| "that program is no longer running".to_owned())
 }
 
 /// Stop the program behind `id`, if it is still running.
@@ -909,5 +922,35 @@ sys.stderr.write('bye'); sys.exit(3)
             );
             stop(id);
         }
+    }
+
+    /// A server too busy to read its input: the window's thread sends to it, so
+    /// neither that nor stopping it may wait.
+    #[test]
+    fn a_server_that_stops_reading_holds_up_nothing() {
+        let Some(python) = ws_tools::find(&["python", "python3"]) else {
+            return;
+        };
+        let mut cmd = Command::new(python);
+        cmd.args(["-c", "import time; time.sleep(60)"]);
+        let (exited, exit) = std::sync::mpsc::channel();
+        let id = start(cmd, move |e| {
+            let _ = exited.send(e);
+        })
+        .unwrap();
+        let (done, sent) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let text = format!(r#"{{"text":"{}"}}"#, "x".repeat(1_000_000));
+            send(id, &text).unwrap();
+            send(id, "{}").unwrap();
+            stop(id);
+            done.send(()).unwrap();
+        });
+        let moment = std::time::Duration::from_secs(5);
+        assert!(sent.recv_timeout(moment).is_ok(), "the window froze");
+        assert!(
+            matches!(exit.recv_timeout(moment), Ok(BridgeEvent::Exit { .. })),
+            "and it is stopped"
+        );
     }
 }

@@ -266,27 +266,6 @@ async fn measure(
     })
 }
 
-/// End the start command and everything it started.
-async fn kill_tree(child: &mut tokio::process::Child) {
-    #[cfg(windows)]
-    if let Some(pid) = child.id() {
-        let mut k = tokio::process::Command::new("taskkill");
-        k.args(["/T", "/F", "/PID", &pid.to_string()])
-            .creation_flags(0x0800_0000);
-        let _ = k.output().await;
-    }
-    // Started as the leader of its own process group (see `sandbox_run`), so
-    // the group's id is its pid: this ends the server a shell started, too.
-    #[cfg(unix)]
-    if let Some(pid) = child.id() {
-        let _ = tokio::process::Command::new("kill")
-            .args(["-KILL", "--", &format!("-{pid}")])
-            .output()
-            .await;
-    }
-    let _ = child.kill().await;
-}
-
 /// Start the system in `dir` (inside `root`), wait until it answers, measure
 /// every probe for `seconds` with `concurrency` callers each, then stop it.
 #[tauri::command]
@@ -341,21 +320,18 @@ pub async fn sandbox_run(
     say(format!("Starting: {}", spec.start));
     let output = Arc::new(Mutex::new(String::new()));
     let mut start = crate::workspace::shell(&spec.start);
-    // Its own process group, so kill_tree can end everything it starts.
-    #[cfg(unix)]
-    start.process_group(0);
-    let mut child = start
+    start
         .current_dir(&cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
+        .kill_on_drop(true);
+    let mut child = crate::workspace::spawn_group(start)
         .map_err(|e| format!("could not run {}: {e}", spec.start))?;
-    if let Some(o) = child.stdout.take() {
+    if let Some(o) = child.stdout().take() {
         keep_output(o, output.clone());
     }
-    if let Some(e) = child.stderr.take() {
+    if let Some(e) = child.stderr().take() {
         keep_output(e, output.clone());
     }
 
@@ -431,7 +407,8 @@ pub async fn sandbox_run(
             )),
         }
     }
-    kill_tree(&mut child).await;
+    // Even when the start command has ended: the servers it left are in its group.
+    let _ = child.start_kill();
     let out = tail(&output);
     match result {
         Ok(parts) => Ok(Report { parts, output: out }),
@@ -449,6 +426,16 @@ pub fn sandbox_stop() -> Result<(), String> {
     Ok(())
 }
 
+/// Stop the running sandbox, if any, and wait until its system is down, for
+/// Workspace to quit: nothing would stop it afterwards.
+pub fn stop_and_wait() {
+    let _ = sandbox_stop();
+    let began = Instant::now();
+    while RUNNING.lock().is_ok_and(|r| r.is_some()) && began.elapsed() < STOP_TIMEOUT {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // Tests may unwrap and expect: a panic is the failure report.
@@ -457,6 +444,9 @@ mod tests {
     use super::{Probe, local_url, measure, percentile};
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
+
+    /// One sandbox runs at a time, so the tests that start one take turns.
+    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[test]
     fn requests_only_go_to_this_computer() {
@@ -517,6 +507,7 @@ mod tests {
     /// The whole run: start a real server, wait for it, measure it, end it.
     #[tokio::test]
     async fn starts_measures_and_stops_the_system() {
+        let _turn = TURN.lock().await;
         if std::process::Command::new("node")
             .arg("--version")
             .output()
@@ -564,6 +555,7 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_to_measure_other_computers() {
+        let _turn = TURN.lock().await;
         let spec: super::Spec = serde_json::from_value(serde_json::json!({
             "start": "echo never runs",
             "probes": { "api": { "method": "GET", "url": "http://example.com/" } },
@@ -623,6 +615,61 @@ mod tests {
         assert!(
             m.error.as_deref().is_some_and(|e| e.contains("500")),
             "{m:?}"
+        );
+    }
+
+    /// Workspace quits only once the system is down, by its own stop command
+    /// too: nothing would stop it afterwards.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quitting_stops_the_system_first() {
+        let _turn = TURN.lock().await;
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipped: no Node.js");
+            return;
+        }
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("server.js"),
+            "require('http').createServer((q, r) => r.end('ok')).listen(Number(process.argv[2]), '127.0.0.1');",
+        )
+        .unwrap();
+        let url = format!("http://127.0.0.1:{port}/");
+        let spec: super::Spec = serde_json::from_value(serde_json::json!({
+            "start": format!("node server.js {port}"),
+            "stop": "echo down > stopped.txt",
+            "ready": url,
+            "probes": { "api": { "method": "GET", "url": url } },
+        }))
+        .unwrap();
+        let root = dir.path().display().to_string();
+        let progress = tauri::ipc::Channel::new(|_| Ok(()));
+        let run = tokio::spawn(super::sandbox_run(
+            root,
+            String::new(),
+            spec,
+            30,
+            1,
+            progress,
+        ));
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(!run.is_finished(), "it did not start");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::task::spawn_blocking(super::stop_and_wait)
+            .await
+            .unwrap();
+        assert!(dir.path().join("stopped.txt").exists(), "quit too early");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(),
+            "the server is still running"
         );
     }
 }

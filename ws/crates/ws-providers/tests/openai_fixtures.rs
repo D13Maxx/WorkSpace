@@ -271,3 +271,149 @@ fn the_raw_payload_records_the_model_the_response_reports() {
         Some("gpt-test-2026")
     );
 }
+
+// ---- tools ------------------------------------------------------------
+
+fn calls_of(events: &[BackendEvent]) -> Vec<(&str, Option<&str>, &str)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            BackendEvent::ToolCallDelta {
+                call_id,
+                name,
+                args_delta,
+            } => Some((call_id.as_str(), name.as_deref(), args_delta.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn message(role: Role, parts: Vec<Part>) -> RenderedMessage {
+    RenderedMessage {
+        source_id: MsgId::new(),
+        role,
+        parts,
+    }
+}
+
+fn call(id: &str, name: &str, args: &str) -> Part {
+    Part::ToolCall {
+        call_id: id.to_owned(),
+        name: name.to_owned(),
+        args_json: args.to_owned(),
+    }
+}
+
+fn result(id: &str, text: &str, is_error: bool) -> Part {
+    Part::ToolResult {
+        call_id: id.to_owned(),
+        content: vec![Part::text(text)],
+        is_error,
+    }
+}
+
+fn request(model: &str, messages: Vec<RenderedMessage>) -> BackendRequest {
+    BackendRequest {
+        model: ModelRef::new("test", model),
+        view: RenderedView {
+            system: None,
+            messages,
+        },
+        max_output_tokens: 1024,
+        thinking: ThinkingMode::Off,
+        raw_payloads: BTreeMap::new(),
+        blobs: BTreeMap::new(),
+        tools: vec![ws_context::ToolSpec {
+            name: "read_file".to_owned(),
+            description: "Read a file".to_owned(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "additionalProperties": false,
+            }),
+        }],
+    }
+}
+
+#[test]
+fn function_calls_arrive_whole_and_end_the_reply_as_tool_use() {
+    for chunk in [usize::MAX, 7] {
+        let (events, _) = decode_chunked("tool_calls.sse", chunk);
+        assert_eq!(
+            calls_of(&events),
+            [
+                ("call_5", Some("read_file"), r#"{"path":"main.rs"}"#),
+                ("call_6", Some("list_dir"), "{}"),
+            ]
+        );
+        assert!(events.contains(&BackendEvent::Done {
+            stop_reason: StopReason::ToolUse
+        }));
+    }
+}
+
+#[test]
+fn calls_and_their_results_go_back_paired_by_call_id() {
+    let results = || {
+        message(
+            Role::Tool,
+            vec![
+                result("call_5", "fn main() {}", false),
+                result("call_6", "no folder", true),
+            ],
+        )
+    };
+    // Replayed from the stored response: its reasoning goes with the calls.
+    let (_, decoder) = decode("tool_calls.sse");
+    let asked = message(
+        Role::Assistant,
+        vec![
+            call("call_5", "read_file", r#"{"path":"main.rs"}"#),
+            call("call_6", "list_dir", "{}"),
+        ],
+    );
+    let id = asked.source_id;
+    let mut replayed = request("gpt-test-2026", vec![asked, results()]);
+    // Rebuilt, as for a chat that changed models: the same, without reasoning.
+    let rebuilt = build_body(&replayed, true);
+    replayed.raw_payloads.insert(id, decoder.raw_payload());
+    let replayed = build_body(&replayed, true);
+
+    for (body, reasoning) in [(replayed, 1), (rebuilt, 0)] {
+        let input = body["input"].as_array().unwrap();
+        let kinds: Vec<_> = input.iter().map(|i| i["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds[..reasoning], ["reasoning"][..reasoning]);
+        assert_eq!(
+            kinds[reasoning..],
+            [
+                "function_call",
+                "function_call",
+                "function_call_output",
+                "function_call_output"
+            ]
+        );
+        let items = &input[reasoning..];
+        assert_eq!(items[0]["call_id"], "call_5");
+        assert_eq!(items[0]["name"], "read_file");
+        assert_eq!(items[0]["arguments"], r#"{"path":"main.rs"}"#);
+        assert_eq!(items[2]["call_id"], "call_5");
+        assert_eq!(items[2]["output"], "fn main() {}");
+        // There is no error flag: the text has to say it.
+        assert_eq!(items[3]["output"], "Error: no folder");
+
+        let tool = &body["tools"][0];
+        assert_eq!(
+            (&tool["type"], &tool["name"]),
+            (&"function".into(), &"read_file".into())
+        );
+        assert_eq!(tool["parameters"]["properties"]["path"]["type"], "string");
+        // Strict schemas list every property as required; these do not.
+        assert_eq!(tool["strict"], false);
+    }
+    let mut plain = request(
+        "gpt-test-2026",
+        vec![message(Role::User, vec![Part::text("hi")])],
+    );
+    plain.tools.clear();
+    assert!(build_body(&plain, true).get("tools").is_none());
+}
