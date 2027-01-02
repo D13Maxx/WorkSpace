@@ -94,8 +94,8 @@ cargo run -p ws-engine-cli -- chat path/to/model.gguf --system "Be brief."
 
 Add `--release`, and set `RUSTFLAGS="-C target-cpu=native"`: without this
 processor's AVX2 instructions a model runs about five times slower. `install.ps1`
-does both; the published installers are built for any processor, so local models
-are slow in them.
+does both. The published installers are built for any processor with AVX2
+(`x86-64-v3`, in `release.yml`), and check for it before they install.
 
 To see a real model use tools (never run in CI):
 

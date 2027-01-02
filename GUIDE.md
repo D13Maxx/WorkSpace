@@ -208,8 +208,6 @@ tokens that fits in free memory; **Context cap** takes up to 32,768. Under about
 
 It runs on the processor, so the first reply in a chat can take a minute or more
 while it reads the tools and the outline. After that it reads only what is new.
-A copy installed with `install.ps1` is built for your processor; the downloaded
-installers are not, and run local models about five times slower.
 
 The engine also runs on its own, outside the app; see [DEVELOPING.md](DEVELOPING.md#the-local-engine-on-its-own).
 
