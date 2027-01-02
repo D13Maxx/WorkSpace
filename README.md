@@ -3,7 +3,7 @@
 A desktop AI workspace for Windows and Linux: one conversation across API
 models and a local model, a code editor with language servers and a debugger,
 agent teams that plan and build in parallel, and the Workshop for designing
-software visually.
+software visually. See [what's new](CHANGELOG.md).
 
 <!-- Screenshot: put the image in images/ and uncomment.
 ![Workspace](images/workspace.png)
@@ -11,13 +11,14 @@ software visually.
 
 - **Chat with any model, switch freely.** Anthropic, OpenAI, Gemini, any
   OpenAI-compatible endpoint (OpenRouter, Groq, a local llama.cpp) and a built-in
-  engine for GGUF models. Switching to a model with a smaller window summarises
+  engine for GGUF models, where Qwen and Llama work on your files too. Switching to a model with a smaller window summarises
   the older messages and keeps the recent ones, and shows you exactly what the
   model received.
 - **A real editor.** Language servers (definitions, references, rename, code
   actions), a debugger, git (changed lines, staging, commits, blame), split
   editors, a terminal, Ctrl+P, Vim mode, your own keymap. **Run** compiles and
-  runs Python, JavaScript/TypeScript, C/C++, Rust and LaTeX files.
+  runs Python, JavaScript/TypeScript, C/C++, Rust, Java, Kotlin, Ruby, PHP and
+  LaTeX files.
 - **Agent teams.** Tick *Coordinate*: a lead model plans the task and starts
   workers (on a cheaper model if you like) that run side by side, talk in a team
   chat you can watch and join, work in their own git copies, and ask you only
@@ -27,9 +28,9 @@ software visually.
   to inspect it without its source.
 - **Git and GitHub.** Branches, push and pull, the branch's pull request and
   CI, cloning a repo, and GitHub's own tools for the agent if you want them.
-- **The Workshop.** Draw a system from parts and connectors, simulate its load
-  to find bugs and bottlenecks, then have the agent build it and measure the
-  real thing.
+- **The Workshop.** Draw a system from 82 parts and 29 connectors, or from a
+  description. Simulate its load, a traffic spike or an outage to find bugs and
+  bottlenecks, then have agents build it and measure the real thing.
 - **Tools and skills.** Add MCP tool servers (with a form, or by pasting a
   config) and Claude Code-style skills (write one, or add them from GitHub)
   from Settings, without restarting. Turn a codebase into a knowledge graph you
@@ -137,5 +138,6 @@ how the code is laid out.
 
 Apache License 2.0; see [LICENSE](LICENSE). The bundled Ponytail and
 Understand-Anything skills and pipeline, and Reverse Engineer Anything, are MIT,
-with their licences alongside. Reverse Engineer Anything is for software you
+with their licences alongside. The installers bring the licences of every library
+Workspace is built with, in `licenses` where it is installed. Reverse Engineer Anything is for software you
 own or are allowed to examine.

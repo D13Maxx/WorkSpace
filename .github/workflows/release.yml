@@ -31,6 +31,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # First, so a forgotten version or changelog costs a minute, not an hour.
+      - name: Read what's new from the changelog
+        id: changelog
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if ! grep -qF "\"version\": \"$version\"" ws/app/src-tauri/tauri.conf.json; then
+            echo "::error::tauri.conf.json has another version than the tag $GITHUB_REF_NAME"
+            exit 1
+          fi
+          notes="$(awk -v v="$version" '/^## /{on=($2==v); next} on' CHANGELOG.md)"
+          if [ -z "$notes" ]; then
+            echo "::error::CHANGELOG.md says nothing about $version"
+            exit 1
+          fi
+          { echo "notes<<END_OF_NOTES"; echo "$notes"; echo "END_OF_NOTES"; } >> "$GITHUB_OUTPUT"
+
       - name: Linux build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -63,6 +81,10 @@ jobs:
         working-directory: ws/app
         run: node scripts/build-rea.mjs
 
+      - name: Collect the licences of what Workspace is built with
+        working-directory: ws/app
+        run: node scripts/build-licenses.mjs
+
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -72,12 +94,16 @@ jobs:
           tagName: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
           releaseName: Workspace ${{ github.ref_name }}
           releaseBody: |
-            **Windows:** download the `-setup.exe` and run it. Windows SmartScreen may warn because the installer isn't signed yet: choose *More info → Run anyway*.
+            ${{ steps.changelog.outputs.notes }}
 
-            **Linux (Ubuntu, Debian, Mint…):** download the `.deb` and install it with `sudo apt install ./Workspace_*.deb`.
+            ### Install
+
+            **Windows 10/11:** download the `-setup.exe` and run it. Windows SmartScreen may warn because the installer isn't signed yet: choose *More info → Run anyway*.
+
+            **Linux (Ubuntu 22.04+, Debian 12+, Mint…):** download the `.deb` and install it with `sudo apt install ./Workspace_*.deb`.
 
             Both need a processor with AVX2, which most since 2015 have.
 
-            See the README for what else to install (git, Node, Python, language servers) to use every feature.
+            See the [README](https://github.com/D13Maxx/WorkSpace#what-else-to-install) for what else to install (git, Node, Python, language servers) to use every feature.
           releaseDraft: true
           prerelease: false

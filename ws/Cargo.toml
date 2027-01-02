@@ -16,7 +16,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -82,7 +82,7 @@ rmcp = { version = "3.5.1", default-features = false, features = ["client", "tra
 # Code Mode: models write JavaScript that searches and calls tools, run in an
 # embedded QuickJS with no file, network or process access. "futures" makes
 # host functions async (a tool call is awaited by the script).
-rquickjs = { version = "0.14.0", default-features = false, features = ["futures"] }
+rquickjs = { version = "0.15.0", default-features = false, features = ["futures"] }
 
 # dev
 proptest = "1.11.0"

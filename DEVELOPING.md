@@ -4,7 +4,7 @@ Building, testing and releasing the app, and how the code is laid out.
 
 ## Build from source
 
-Rust stable (1.85+) and Node 20+. On Windows, Visual Studio Build Tools with the
+Rust stable (1.88+) and Node 20+. On Windows, Visual Studio Build Tools with the
 C++ workload, the WebView2 runtime (already on Windows 11), and
 [Strawberry Perl](https://strawberryperl.com)
 (`winget install StrawberryPerl.StrawberryPerl`): the chat database is
@@ -31,6 +31,7 @@ pipeline and Reverse Engineer Anything bundled first:
 cd ws/app
 node scripts/build-ua-pipeline.mjs
 node scripts/build-rea.mjs
+node scripts/build-licenses.mjs
 npm run tauri build -- --bundles nsis   # or: --bundles deb
 ```
 
@@ -41,10 +42,14 @@ Close Workspace first; a running copy cannot be replaced.
 
 ### Releasing
 
-Push a tag such as `v0.2.0` (after setting the same version in
-`ws/app/src-tauri/tauri.conf.json`). GitHub Actions builds the Windows installer
-and the `.deb` and attaches them to a draft release with install instructions;
-add what's new, check both files are there, and publish. If a build fails
+Set the new version in `ws/app/src-tauri/tauri.conf.json` (the one users see),
+`ws/Cargo.toml` and `ws/app/package.json`, and say what's new under a
+`## 0.3.0` heading in [CHANGELOG.md](CHANGELOG.md). Once that is on `main`, push a
+tag such as `v0.3.0`. GitHub Actions builds the Windows installer and the `.deb`
+and attaches them to a draft release, with the changelog and install
+instructions as its text; check both files, and publish. It stops at once if the
+tag and the version differ, or the changelog has nothing on it. To try the build
+without a release, run the Release workflow by hand from the Actions tab. If a build fails
 before publishing, delete the draft, fix it, and push the tag again.
 
 ## Test

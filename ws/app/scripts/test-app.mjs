@@ -56,6 +56,7 @@ const replies = {
   app_data_folder: () => "C:\\data",
   hide_if_working: () => working,
   unsaved_blueprints: () => 0,
+  "plugin:app|version": () => "9.8.7",
   "plugin:dialog|message": ({ message }) => (dialogs.push(message), answer),
 };
 mockIPC(
@@ -332,6 +333,10 @@ assert.ok(/3 tools/.test(settings.textContent) && /starting/.test(settings.textC
 replies.mcp_status = () => ({ config_path: "mcp.json", servers: [server("quick", { tools: 3 }), server("slow", { error: "it did not answer" })] });
 await act(() => new Promise((r) => setTimeout(r, 1200)));
 assert.ok(/did not answer/.test(settings.textContent) && !/starting…/.test(settings.textContent), settings.textContent);
+
+// Settings says which version this is, for anyone reporting a problem.
+await click("Settings");
+assert.ok(page.body.textContent.includes("Workspace 9.8.7"));
 
 await vite.close();
 console.log("main window: ok");

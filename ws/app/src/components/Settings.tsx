@@ -11,6 +11,7 @@ import {
   type RoleModel,
   type ModelProfile,
 } from "../api";
+import { getVersion } from "@tauri-apps/api/app";
 import { LocalModelSection } from "./LocalModel";
 import { UsageSection } from "./Usage";
 import { Languages } from "./Languages";
@@ -820,6 +821,8 @@ export function Settings({ onClose, models, onModelsChanged }: Props) {
   const [backends, setBackends] = useState<BackendInfo[]>([]);
   // Null: the overview.
   const [page, setPage] = useState<string | null>(null);
+  const [version, setVersion] = useState("");
+  useEffect(() => void getVersion().then(setVersion, () => {}), []);
 
   const refreshBackends = useCallback(() => {
     api
@@ -943,6 +946,7 @@ export function Settings({ onClose, models, onModelsChanged }: Props) {
                   </div>
                 ))}
               </div>
+              {version && <p className="muted">Workspace {version}</p>}
             </div>
           )}
         </div>
