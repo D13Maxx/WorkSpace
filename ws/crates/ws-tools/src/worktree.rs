@@ -184,22 +184,85 @@ const JUNK: [&str; 10] = [
     ":(exclude,glob)**/*.tsbuildinfo",
 ];
 
+/// What builds and tools write into ignored files and folders. Anything else
+/// git ignores may be the helper's work: notes in `docs/`, say, or a `.env`.
+const OUTPUT: [&str; 19] = [
+    // Virtual environments, caches, a tool's own notes.
+    ":(exclude,glob)**/.*/**",
+    ":(exclude,glob)**/target/**",
+    ":(exclude,glob)**/dist/**",
+    ":(exclude,glob)**/build/**",
+    ":(exclude,glob)**/out/**",
+    ":(exclude,glob)**/obj/**",
+    ":(exclude,glob)**/bin/**",
+    ":(exclude,glob)**/coverage/**",
+    ":(exclude,glob)**/vendor/**",
+    ":(exclude,glob)**/venv/**",
+    ":(exclude,glob)**/env/**",
+    ":(exclude,glob)**/*.log",
+    ":(exclude,glob)**/*.o",
+    ":(exclude,glob)**/*.obj",
+    ":(exclude,glob)**/*.class",
+    ":(exclude,glob)**/*.exe",
+    ":(exclude,glob)**/*.dll",
+    ":(exclude,glob)**/*.so",
+    ":(exclude,glob)**/*.pdb",
+];
+
+/// The ignored files the helper wrote, less [`JUNK`] and [`OUTPUT`]. The
+/// worktree started without any, and no commit takes them.
+fn ignored_work(top: &str) -> Result<Vec<String>, String> {
+    let mut args = vec![
+        "ls-files",
+        "-z",
+        "-o",
+        "-i",
+        "--exclude-standard",
+        "--",
+        ".",
+    ];
+    args.extend(JUNK);
+    args.extend(OUTPUT);
+    let out = run(top, &args, None, &[])?;
+    Ok(out
+        .split('\0')
+        // Not a link, which could lead to a file outside the worktree.
+        .filter(|p| {
+            !p.is_empty()
+                && Path::new(top)
+                    .join(p)
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file())
+        })
+        .map(str::to_owned)
+        .collect())
+}
+
 /// Commit what the helper left in its worktree, less [`JUNK`]. Returns
-/// whether there was anything to commit.
+/// whether it holds any work, which the helper may have committed itself or
+/// put in files git ignores.
 ///
 /// # Errors
 /// Git fails.
-pub fn seal(top: &str, message: &str) -> Result<bool, String> {
+pub fn seal(wt: &Worktree, message: &str) -> Result<bool, String> {
+    let top = wt.top.as_str();
+    // A helper that went on in a branch of its own: bring its work back to the
+    // one the user merges, unless that would drop something from it.
+    if git(top, &["rev-parse", "--abbrev-ref", "HEAD"])? != wt.branch
+        && git(top, &["merge-base", "--is-ancestor", &wt.branch, "HEAD"]).is_ok()
+    {
+        git(top, &["checkout", "-q", "-B", &wt.branch])?;
+    }
     let mut add = vec!["add", "-A", "--", "."];
     add.extend(JUNK);
     git(top, &add)?;
     // What was staged, not the status: junk left out still shows as untracked.
-    if git(top, &["diff", "--cached", "--name-only"])?.is_empty() {
-        return Ok(false);
+    if !git(top, &["diff", "--cached", "--name-only"])?.is_empty() {
+        let mut args: Vec<&str> = IDENTITY.to_vec();
+        args.extend(["commit", "-q", "-m", message]);
+        git(top, &args)?;
     }
-    let mut args: Vec<&str> = IDENTITY.to_vec();
-    args.extend(["commit", "-q", "-m", message]);
-    git(top, &args).map(|_| true)
+    Ok(!diff_names(top, &[&wt.base, "HEAD"])?.is_empty() || !ignored_work(top)?.is_empty())
 }
 
 fn exists(root: &str, branch: &str) -> bool {
@@ -213,6 +276,18 @@ fn exists(root: &str, branch: &str) -> bool {
         ],
     )
     .is_ok()
+}
+
+/// The folder of the worktree on `branch`, if there is one.
+fn folder_of(top: &str, branch: &str) -> Result<Option<String>, String> {
+    let list = git(top, &["worktree", "list", "--porcelain"])?;
+    let want = format!("branch refs/heads/{branch}");
+    // Blocks of "worktree <path>", "HEAD <id>", "branch refs/heads/<name>".
+    Ok(list
+        .split("\n\n")
+        .find(|block| block.lines().any(|l| l == want))
+        .and_then(|block| block.lines().next()?.strip_prefix("worktree "))
+        .map(str::to_owned))
 }
 
 /// What the helper changed, or `None` once it has been merged or discarded.
@@ -230,19 +305,31 @@ pub fn changes(root: &str, base: &str, branch: &str) -> Result<Option<Vec<Change
         &[],
     )?;
     // -z: "added\tremoved\tpath\0", with "-" counts for binary files.
-    Ok(Some(
-        out.split('\0')
-            .filter_map(|record| {
-                let mut f = record.splitn(3, '\t');
-                let (added, removed, path) = (f.next()?, f.next()?, f.next()?);
-                Some(Changed {
-                    path: path.to_owned(),
-                    added: added.parse().ok(),
-                    removed: removed.parse().ok(),
-                })
+    let mut all: Vec<Changed> = out
+        .split('\0')
+        .filter_map(|record| {
+            let mut f = record.splitn(3, '\t');
+            let (added, removed, path) = (f.next()?, f.next()?, f.next()?);
+            Some(Changed {
+                path: path.to_owned(),
+                added: added.parse().ok(),
+                removed: removed.parse().ok(),
             })
-            .collect(),
-    ))
+        })
+        .collect();
+    if let Some(folder) = folder_of(root, branch)? {
+        for path in ignored_work(&folder)? {
+            let text = std::fs::read_to_string(Path::new(&folder).join(&path)).ok();
+            all.push(Changed {
+                path,
+                added: text
+                    .as_ref()
+                    .and_then(|t| u32::try_from(t.lines().count()).ok()),
+                removed: text.map(|_| 0),
+            });
+        }
+    }
+    Ok(Some(all))
 }
 
 /// The helper's whole change, as a unified diff.
@@ -270,6 +357,37 @@ fn diff_names(root: &str, args: &[&str]) -> Result<Vec<String>, String> {
     Ok(names.map(str::to_owned).collect())
 }
 
+/// Copy the ignored files the helper wrote into the project, and return the
+/// ones left out because the user has their own.
+fn bring_ignored(top: &str, branch: &str) -> Result<Vec<String>, String> {
+    let mut left_out = Vec::new();
+    let Some(folder) = folder_of(top, branch)? else {
+        return Ok(left_out);
+    };
+    for path in ignored_work(&folder)? {
+        let bytes = std::fs::read(Path::new(&folder).join(&path)).map_err(|e| e.to_string());
+        let copied = bytes.and_then(|bytes| {
+            let to = crate::files::resolve_for_write(top, &path)?;
+            if to.exists() {
+                if std::fs::read(&to).ok().as_ref() != Some(&bytes) {
+                    left_out.push(path.clone());
+                }
+                return Ok(());
+            }
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&to, bytes).map_err(|e| e.to_string())
+        });
+        copied.map_err(|e| {
+            format!(
+                "Merged, except {path}, which could not be copied: {e}. It is still in {folder}."
+            )
+        })?;
+    }
+    Ok(left_out)
+}
+
 /// Put the helper's changes into the user's files, uncommitted, then remove
 /// its worktree. A clean apply first; if the user changed the same lines
 /// meanwhile, a three-way merge that may leave conflict markers to resolve,
@@ -281,7 +399,13 @@ fn diff_names(root: &str, args: &[&str]) -> Result<Vec<String>, String> {
 pub fn merge(root: &str, base: &str, branch: &str) -> Result<String, String> {
     let top = git(root, &["rev-parse", "--show-toplevel"])?;
     let patch = run(&top, &["diff", "--binary", base, branch], None, &[])?;
-    let note = if patch.is_empty() {
+    let ignored = match folder_of(&top, branch)? {
+        Some(folder) => !ignored_work(&folder)?.is_empty(),
+        None => false,
+    };
+    let mut note = if patch.is_empty() && ignored {
+        "Merged into your files. Git ignores them, so they do not show as changes.".to_owned()
+    } else if patch.is_empty() {
         "There was nothing to merge.".to_owned()
     } else if run(
         &top,
@@ -324,6 +448,13 @@ pub fn merge(root: &str, base: &str, branch: &str) -> Result<String, String> {
             Err(e) => return Err(format!("Could not merge: {e}")),
         }
     };
+    let left_out = bring_ignored(&top, branch)?;
+    if !left_out.is_empty() {
+        note.push_str(&format!(
+            " Left out, because you have your own: {}.",
+            left_out.join(", ")
+        ));
+    }
     discard(root, branch)?;
     Ok(note)
 }
@@ -334,15 +465,8 @@ pub fn merge(root: &str, base: &str, branch: &str) -> Result<String, String> {
 /// Git fails.
 pub fn discard(root: &str, branch: &str) -> Result<(), String> {
     let top = git(root, &["rev-parse", "--show-toplevel"])?;
-    let list = git(&top, &["worktree", "list", "--porcelain"])?;
-    let want = format!("branch refs/heads/{branch}");
-    // Blocks of "worktree <path>", "HEAD <id>", "branch refs/heads/<name>".
-    let path = list
-        .split("\n\n")
-        .find(|block| block.lines().any(|l| l == want))
-        .and_then(|block| block.lines().next()?.strip_prefix("worktree "));
-    if let Some(path) = path {
-        git(&top, &["worktree", "remove", "--force", path])?;
+    if let Some(path) = folder_of(&top, branch)? {
+        git(&top, &["worktree", "remove", "--force", &path])?;
     }
     if exists(&top, branch) {
         git(&top, &["branch", "-D", branch])?;
@@ -404,7 +528,7 @@ mod tests {
 
         std::fs::write(Path::new(&wt.folder).join("a.txt"), "ONE\ntwo\nthree\n").unwrap();
         std::fs::write(Path::new(&wt.folder).join("made.txt"), "by helper\n").unwrap();
-        assert!(seal(&wt.top, "worker: tidy").unwrap());
+        assert!(seal(&wt, "worker: tidy").unwrap());
         // The user's files have not changed yet.
         assert_eq!(read(root, "a.txt"), "one\ntwo\nthree\n");
 
@@ -433,7 +557,7 @@ mod tests {
         let root = dir.path().to_str().unwrap();
         let wt = create(root, "d1").unwrap().unwrap();
         std::fs::write(Path::new(&wt.folder).join("a.txt"), "changed\n").unwrap();
-        assert!(seal(&wt.top, "worker").unwrap());
+        assert!(seal(&wt, "worker").unwrap());
         discard(root, &wt.branch).unwrap();
         assert_eq!(read(root, "a.txt"), "one\ntwo\n");
         assert!(!Path::new(&wt.top).exists());
@@ -474,13 +598,10 @@ mod tests {
         ] {
             put(junk);
         }
-        assert!(
-            !seal(&wt.top, "worker").unwrap(),
-            "only junk: nothing to save"
-        );
+        assert!(!seal(&wt, "worker").unwrap(), "only junk: nothing to save");
 
         put("calc.py");
-        assert!(seal(&wt.top, "worker").unwrap());
+        assert!(seal(&wt, "worker").unwrap());
         let changed = changes(root, &wt.base, &wt.branch).unwrap().unwrap();
         let paths: Vec<_> = changed.iter().map(|c| c.path.as_str()).collect();
         assert_eq!(paths, ["calc.py"]);
@@ -490,7 +611,70 @@ mod tests {
     fn a_helper_that_changed_nothing_has_nothing_to_seal() {
         let Some(dir) = repo() else { return };
         let wt = create(dir.path().to_str().unwrap(), "n1").unwrap().unwrap();
-        assert!(!seal(&wt.top, "worker").unwrap());
+        assert!(!seal(&wt, "worker").unwrap());
+    }
+
+    /// Helpers often commit their own work, some on a branch they made.
+    #[test]
+    fn work_a_helper_committed_itself_is_kept() {
+        for own_branch in [false, true] {
+            let Some(dir) = repo() else { return };
+            let root = dir.path().to_str().unwrap();
+            let wt = create(root, "c1").unwrap().unwrap();
+            if own_branch {
+                git(&wt.top, &["checkout", "-q", "-b", "feature"]).unwrap();
+            }
+            std::fs::write(Path::new(&wt.folder).join("made.txt"), "done\n").unwrap();
+            git(&wt.top, &["add", "."]).unwrap();
+            git(&wt.top, &["commit", "-q", "-m", "my own commit"]).unwrap();
+
+            assert!(seal(&wt, "worker").unwrap(), "it changed something");
+            let changed = changes(root, &wt.base, &wt.branch).unwrap().unwrap();
+            assert_eq!(changed[0].path, "made.txt");
+            merge(root, &wt.base, &wt.branch).unwrap();
+            assert_eq!(read(root, "made.txt"), "done\n");
+            assert!(!Path::new(&wt.top).exists());
+        }
+    }
+
+    /// Git leaves ignored files out of every commit, so they need their own way
+    /// to the user. What builds and tools leave behind does not go along.
+    #[test]
+    fn ignored_files_a_helper_wrote_are_kept_and_merged() {
+        let Some(dir) = repo() else { return };
+        let root = dir.path().to_str().unwrap();
+        std::fs::write(
+            dir.path().join(".gitignore"),
+            "docs/\n.env\ntarget/\n.venv/\n*.log\n",
+        )
+        .unwrap();
+        let wt = create(root, "i1").unwrap().unwrap();
+        let put = |rel: &str| {
+            let path = Path::new(&wt.folder).join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "theirs\n").unwrap();
+        };
+        for output in ["target/debug/app", ".venv/lib/x.py", "run.log"] {
+            put(output);
+        }
+        assert!(!seal(&wt, "worker").unwrap(), "only build output");
+
+        put("docs/plan.md");
+        put(".env");
+        assert!(seal(&wt, "worker").unwrap());
+        let changed = changes(root, &wt.base, &wt.branch).unwrap().unwrap();
+        let paths: Vec<_> = changed.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, [".env", "docs/plan.md"]);
+        assert_eq!(changed[0].added, Some(1));
+
+        // The user's own ignored file is not replaced, and the merge says so.
+        std::fs::write(dir.path().join(".env"), "mine\n").unwrap();
+        let said = merge(root, &wt.base, &wt.branch).unwrap();
+        assert!(said.contains(".env") && !said.contains("nothing"), "{said}");
+        assert_eq!(read(root, ".env"), "mine\n");
+        assert_eq!(read(root, "docs/plan.md"), "theirs\n");
+        assert!(!dir.path().join("target").exists());
+        assert!(!Path::new(&wt.top).exists());
     }
 
     #[test]
@@ -517,7 +701,7 @@ mod tests {
         }
         let wt = create(root, "h1").unwrap().unwrap();
         crate::files::write_text(&wt.folder, "a.txt", "changed\n").unwrap();
-        assert!(seal(&wt.top, "worker").unwrap());
+        assert!(seal(&wt, "worker").unwrap());
         merge(root, &wt.base, &wt.branch).unwrap();
         assert!(
             !dir.path().join("ran").exists(),
@@ -538,7 +722,7 @@ mod tests {
         let wt = create(root, "m1").unwrap().unwrap();
         std::fs::write(Path::new(&wt.folder).join("a.txt"), "theirs\ntwo\n").unwrap();
         std::fs::write(Path::new(&wt.folder).join("new.txt"), "fresh\n").unwrap();
-        assert!(seal(&wt.top, "worker").unwrap());
+        assert!(seal(&wt, "worker").unwrap());
         std::fs::write(dir.path().join("a.txt"), "mine\ntwo\n").unwrap();
 
         // Not committed: git has no safe copy of it, so nothing is touched.

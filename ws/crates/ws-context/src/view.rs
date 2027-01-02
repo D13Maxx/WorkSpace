@@ -190,6 +190,9 @@ fn transform(
 
     for part in &msg.parts {
         match part {
+            // A reply stopped before its first word holds empty text, which
+            // some APIs reject.
+            Part::Text { text } if text.is_empty() => {}
             Part::Text { .. } => parts.push(part.clone()),
 
             Part::Image { name, .. } if caps.vision => {

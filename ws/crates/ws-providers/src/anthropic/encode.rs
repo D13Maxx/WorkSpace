@@ -27,6 +27,9 @@ fn role_str(role: Role) -> &'static str {
 
 fn encode_part(part: &Part, req: &BackendRequest) -> Option<Value> {
     match part {
+        // Refused by the API, which then refuses the whole chat: a reply stopped
+        // before its first word, an empty file a tool read.
+        Part::Text { text } if text.trim().is_empty() => None,
         Part::Text { text } => Some(json!({"type": "text", "text": text})),
 
         Part::Image { blob, mime, name } => match req.blobs.get(blob) {
@@ -97,8 +100,13 @@ fn encode_message(msg: &RenderedMessage, req: &BackendRequest) -> Option<Value> 
     // omits one is rejected.
     if msg.role == Role::Assistant {
         if let Some(raw) = req.raw_payloads.get(&msg.source_id) {
-            if let Some(content) = raw.get("content").filter(|c| c.is_array()) {
-                return Some(json!({"role": "assistant", "content": content}));
+            // One with nothing in it is not accepted back: see `encode_part`.
+            let empty = |b: &Value| {
+                b["type"] == "text" && b["text"].as_str().is_some_and(|t| t.trim().is_empty())
+            };
+            if let Some(content) = raw.get("content").and_then(Value::as_array) {
+                let kept: Vec<&Value> = content.iter().filter(|b| !empty(b)).collect();
+                return (!kept.is_empty()).then(|| json!({"role": "assistant", "content": kept}));
             }
         }
     }
@@ -348,6 +356,48 @@ mod tests {
             1,
             "an empty content array is rejected by the API"
         );
+    }
+
+    /// The API refuses a request with empty text anywhere in it, so one reply
+    /// stopped before its first word would block the whole chat.
+    #[test]
+    fn empty_text_is_never_sent() {
+        let (stopped, silent) = (MsgId::new(), MsgId::new());
+        let says = |id, role, parts| RenderedMessage {
+            source_id: id,
+            role,
+            parts,
+        };
+        let mut req = request(
+            vec![
+                user("real question"),
+                says(stopped, Role::Assistant, vec![Part::text("")]),
+                says(silent, Role::Assistant, vec![Part::text("\n")]),
+                says(
+                    MsgId::new(),
+                    Role::Tool,
+                    vec![Part::ToolResult {
+                        call_id: "c1".to_owned(),
+                        content: vec![Part::text("")],
+                        is_error: false,
+                    }],
+                ),
+            ],
+            None,
+        );
+        // A reply that ended on its own, saying nothing.
+        req.raw_payloads
+            .insert(silent, json!({"content": [{"type": "text", "text": ""}]}));
+
+        let body = build_body(&req, true);
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        let result = &messages[1]["content"][0];
+        assert_eq!(
+            result["tool_use_id"], "c1",
+            "its call still needs an answer"
+        );
+        assert_eq!(result["content"], json!([]));
     }
 
     #[test]

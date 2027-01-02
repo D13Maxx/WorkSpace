@@ -37,10 +37,11 @@ let answer = "Ok"; // What the user says to them.
 let working = false; // What Rust says when the window is closed.
 const replies = {
   list_conversations: () => chats,
-  create_conversation: ({ title }) => {
-    chats.push({ id: title, title, backend: "anthropic", model_id: "m" });
+  create_conversation: ({ title, backend, modelId }) => {
+    chats.push({ id: title, title, backend, model_id: modelId });
     return title;
   },
+  switch_model: ({ conversation, backend, modelId }) => void Object.assign(chats.find((c) => c.id === conversation), { backend, model_id: modelId }),
   list_models: () => [model("anthropic", "m", true), model("local", "llama", false)],
   load_thread: ({ conversation }) => ({
     conversation_id: conversation, title: conversation, ...(({ backend, model_id }) => ({ backend, model_id }))(chats.find((c) => c.id === conversation)),
@@ -208,7 +209,60 @@ await act(build);
 await settle();
 assert.deepEqual(called("send_message"), []);
 assert.ok(/only chat/.test(dialogs[0]), dialogs[0]);
+
+// Before any key is added there is no model to offer: a first chat says so, and
+// gets one from the provider's own list as soon as there is.
+replies.list_models = () => [];
+await refreshModels();
+calls = [];
+await click("New chat");
+assert.equal(called("create_conversation")[0].modelId, "", "a model nobody offered was made up");
+assert.ok([...page.querySelectorAll("main option")].some((o) => o.textContent === "No model yet"));
+assert.deepEqual(called("switch_model"), []);
+// A build asked for then asks the provider again, and does not start without a model.
+calls = [];
+dialogs = [];
+await act(build);
+await settle();
+assert.deepEqual([...called("create_conversation"), ...called("send_message")], []);
+assert.equal(dialogs.length, 1);
 answer = "Ok";
+replies.list_models = () => [model("anthropic", "claude-opus-9", true), model("anthropic", "claude-sonnet-9", true)];
+await refreshModels();
+assert.deepEqual(called("switch_model").map((c) => [c.conversation, c.modelId]), [["New conversation", "claude-sonnet-9"]]);
+assert.ok(![...page.querySelectorAll("main option")].some((o) => o.textContent === "No model yet"));
+
+// The chat follows a reply as it grows, until the user scrolls up to read.
+// jsdom lays nothing out, so the list's height is set here.
+const list = () => page.querySelector(".messages");
+let height = 1000;
+Object.defineProperty(window.HTMLElement.prototype, "scrollHeight", { configurable: true, get: () => height });
+Object.defineProperty(window.HTMLElement.prototype, "clientHeight", { configurable: true, get: () => 200 });
+const scrollTo = (top) => act(async () => {
+  list().scrollTop = top;
+  list().dispatchEvent(new window.Event("scroll"));
+});
+await openChat("Chat A");
+assert.equal(list().scrollTop, 1000, "a chat opens at its oldest message");
+await scrollTo(300);
+await send("go on");
+assert.equal(list().scrollTop, 1000, "a new reply starts out of sight");
+await scrollTo(800); // The bottom: 200 of 1000 show.
+height = 1100;
+await turn.event({ type: "text_delta", text: "more" });
+assert.equal(list().scrollTop, 1100, "the reply runs on below the screen");
+await scrollTo(600);
+height = 1200;
+await turn.event({ type: "text_delta", text: " and more" });
+assert.equal(list().scrollTop, 600, "scrolling up does not hold");
+await scrollTo(1000);
+height = 1300;
+await turn.event({ type: "text_delta", text: " still" });
+assert.equal(list().scrollTop, 1300, "back at the bottom it does not follow again");
+await turn.end();
+await settle();
+delete window.HTMLElement.prototype.scrollHeight;
+delete window.HTMLElement.prototype.clientHeight;
 
 // Closing asks about unsaved files, by name, before it hides or closes anything.
 await openFile("C:\\a", "one.md");
