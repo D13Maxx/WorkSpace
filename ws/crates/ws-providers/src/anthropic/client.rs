@@ -142,6 +142,19 @@ impl ChatBackend for AnthropicBackend {
     }
 }
 
+/// The limits the API reports for a model, if it does.
+fn reported_limits(item: &serde_json::Value) -> Option<ModelCapabilities> {
+    let number = |key: &str| {
+        let n = item.get(key)?.as_u64().filter(|&n| n > 0)?;
+        u32::try_from(n).ok()
+    };
+    let window = number("max_input_tokens")?.min(crate::MAX_WINDOW);
+    Some(ModelCapabilities {
+        vision: item.pointer("/capabilities/image_input/supported") == Some(&true.into()),
+        ..crate::limits(window, number("max_tokens")?)
+    })
+}
+
 /// Model ids come from the provider, never a hardcoded list.
 fn parse_model_list(backend: &BackendId, body: &serde_json::Value) -> Vec<ModelInfo> {
     body.get("data")
@@ -149,6 +162,8 @@ fn parse_model_list(backend: &BackendId, body: &serde_json::Value) -> Vec<ModelI
         .map(|items| {
             items
                 .iter()
+                // Listed for the record: every request to one fails.
+                .filter(|item| item["lifecycle"] != "retired")
                 .filter_map(|item| {
                     let id = item.get("id").and_then(|v| v.as_str())?;
                     let display = item
@@ -158,9 +173,7 @@ fn parse_model_list(backend: &BackendId, body: &serde_json::Value) -> Vec<ModelI
                     Some(ModelInfo {
                         model: ModelRef::new(backend.clone(), id),
                         display_name: display.to_owned(),
-                        // Anthropic's list endpoint does not report context
-                        // windows, so the profile supplies them.
-                        known_capabilities: None,
+                        known_capabilities: reported_limits(item),
                     })
                 })
                 .collect()
@@ -190,6 +203,40 @@ mod tests {
         assert_eq!(models[0].display_name, "Claude A");
         // Falls back to the id when no display name is given.
         assert_eq!(models[1].display_name, "claude-b");
+    }
+
+    /// As the API answers: its own limits, and models it no longer runs.
+    #[test]
+    fn a_models_limits_come_from_the_provider() {
+        let model = |id: &str, window: u32, reply: u32, lifecycle: &str| {
+            serde_json::json!({
+                "id": id, "max_input_tokens": window, "max_tokens": reply, "lifecycle": lifecycle,
+                "capabilities": {"image_input": {"supported": true}},
+            })
+        };
+        let body = serde_json::json!({"data": [
+            model("claude-new", 1_000_000, 128_000, "active"),
+            model("claude-small", 100_000, 8_192, "deprecated"),
+            model("claude-gone", 200_000, 64_000, "retired"),
+            {"id": "claude-silent", "max_input_tokens": null, "max_tokens": null},
+        ]});
+        let models = parse_model_list(&BackendId::new("anthropic"), &body);
+        let limits: Vec<_> = models
+            .iter()
+            .map(|m| {
+                let caps = m.known_capabilities.as_ref();
+                let caps = caps.map(|c| (c.context_window, c.max_output_tokens, c.vision));
+                (m.model.model_id.as_str(), caps)
+            })
+            .collect();
+        assert_eq!(
+            limits,
+            [
+                ("claude-new", Some((200_000, 32_768, true))),
+                ("claude-small", Some((100_000, 8_192, true))),
+                ("claude-silent", None),
+            ]
+        );
     }
 
     #[test]

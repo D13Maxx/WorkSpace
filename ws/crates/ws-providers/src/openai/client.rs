@@ -157,6 +157,22 @@ const NOT_CHAT: [&str; 13] = [
     "-instruct",
 ];
 
+/// Limits that fit a model, by its name: OpenAI's list gives none. These are
+/// the least any model of its kind takes, as its documentation says.
+fn usual_limits(id: &str) -> Option<ModelCapabilities> {
+    let id = id.strip_prefix("ft:").unwrap_or(id);
+    // The oldest ones take no more than the defaults.
+    if id.starts_with("gpt-3") || id == "gpt-4" || id.starts_with("gpt-4-") {
+        return None;
+    }
+    let (window, reply) = if id.starts_with("gpt-4o") || id.contains("chat") {
+        (128_000, 16_384)
+    } else {
+        (crate::MAX_WINDOW, crate::MAX_REPLY)
+    };
+    Some(crate::limits(window, reply))
+}
+
 /// Model ids come from the provider, never a hardcoded list.
 fn parse_model_list(backend: &BackendId, body: &serde_json::Value) -> Vec<ModelInfo> {
     body.get("data")
@@ -173,9 +189,7 @@ fn parse_model_list(backend: &BackendId, body: &serde_json::Value) -> Vec<ModelI
                     Some(ModelInfo {
                         model: ModelRef::new(backend.clone(), id),
                         display_name: id.to_owned(),
-                        // The list endpoint reports no context window, so the
-                        // profile supplies it.
-                        known_capabilities: None,
+                        known_capabilities: usual_limits(id),
                     })
                 })
                 .collect()
@@ -201,6 +215,34 @@ mod tests {
         let models = parse_model_list(&backend, &body);
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].model.model_id, "gpt-a");
+    }
+
+    #[test]
+    fn a_model_gets_limits_its_family_takes() {
+        let ids = [
+            "gpt-6.2-sol",
+            "o4-mini",
+            "gpt-4.1",
+            "ft:gpt-4o-mini-2024-07-18:me",
+            "gpt-5-chat-latest",
+            "gpt-4-turbo",
+            "gpt-4",
+            "gpt-3.5-turbo",
+        ];
+        let data: Vec<_> = ids.iter().map(|id| serde_json::json!({"id": id})).collect();
+        let models = parse_model_list(
+            &BackendId::new("openai"),
+            &serde_json::json!({ "data": data }),
+        );
+        let limits: Vec<_> = models
+            .iter()
+            .map(|m| {
+                let caps = m.known_capabilities.as_ref();
+                caps.map(|c| (c.context_window, c.max_output_tokens))
+            })
+            .collect();
+        let (large, chat) = (Some((200_000, 32_768)), Some((128_000, 16_384)));
+        assert_eq!(limits, [large, large, large, chat, chat, None, None, None]);
     }
 
     #[test]

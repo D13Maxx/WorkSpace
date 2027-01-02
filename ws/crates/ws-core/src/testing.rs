@@ -33,6 +33,11 @@ pub enum Scripted {
     },
     /// Stop to call tools: `(call_id, name, args_json)` each.
     CallsTools(Vec<(String, String, String)>),
+    /// Stopped at the longest reply allowed, halfway through a tool call.
+    CutOff {
+        text: String,
+        call: (String, String, String),
+    },
     /// `then`, after a pause before anything streams: a model taking its time.
     Delayed {
         delay: std::time::Duration,
@@ -269,6 +274,18 @@ impl ChatBackend for FakeBackend {
             Scripted::RefusesToStart { error } => return Err(error),
             // Unwrapped above.
             Scripted::Delayed { .. } => {}
+            Scripted::CutOff { text, call } => {
+                let (call_id, name, args_delta) = call;
+                events.push(BackendEvent::TextDelta(text));
+                events.push(BackendEvent::ToolCallDelta {
+                    call_id,
+                    name: Some(name),
+                    args_delta,
+                });
+                events.push(BackendEvent::Done {
+                    stop_reason: StopReason::MaxTokens,
+                });
+            }
             Scripted::CallsTools(calls) => {
                 let mut content = Vec::new();
                 for (call_id, name, args) in calls {

@@ -248,9 +248,6 @@ fn is_near(base: &str) -> bool {
         })
 }
 
-/// The largest reply allowance taken from a gateway's list.
-const MAX_REPLY: u32 = 32_768;
-
 /// The limits a gateway reports for a model, when it reports any: OpenRouter
 /// says `context_length` and `top_provider.max_completion_tokens`, Groq
 /// `context_window` and `max_completion_tokens`.
@@ -269,18 +266,12 @@ fn reported_limits(item: &serde_json::Value, tools: bool) -> Option<ModelCapabil
         .and_then(|v| v.as_array())
         .is_some_and(|m| m.iter().any(|v| v.as_str() == Some("image")));
     Some(ModelCapabilities {
-        context_window,
-        // At most a quarter of the window, since the reply's room comes out of
-        // it before the chat gets any; and at most 32k, since gateways charge
-        // credit up front for the largest reply allowed (OpenRouter refused a
-        // 262k allowance on a 1M-window model), and few replies need more.
-        max_output_tokens: reported
-            .unwrap_or(u32::MAX)
-            .min(context_window / 4)
-            .clamp(256, MAX_REPLY),
         vision,
         tools,
-        ..ModelCapabilities::default()
+        // Its cap on the reply matters here: gateways charge credit up front
+        // for the largest one allowed (OpenRouter refused a 262k allowance on
+        // a 1M-window model).
+        ..crate::limits(context_window, reported.unwrap_or(u32::MAX))
     })
 }
 
