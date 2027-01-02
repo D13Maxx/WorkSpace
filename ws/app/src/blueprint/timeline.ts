@@ -9,7 +9,7 @@
 // shortcut: averages only; step through single requests if slowest-1% times
 // are ever needed.
 
-import { graph, heldBySender, holdsOf, ms, queueWait, rate, retriesOf, retryDelay, retryWait, timeoutOf, tryTime, value, type Blueprint, type Finding } from "./model.ts";
+import { graph, heldBySender, holdsOf, inTime, ms, queueWait, rate, retriesOf, retryDelay, retryWait, timeoutOf, tryTime, value, waitVaries, type Blueprint, type Finding } from "./model.ts";
 
 export interface Scenario {
   kind: "steady" | "spike" | "growth" | "outage";
@@ -117,6 +117,8 @@ export function play(bp: Blueprint, s: Scenario): Timeline {
   const full = new Float64Array(P);
   const latency = new Float64Array(P);
   const total = new Float64Array(P);
+  /** How much those times vary, ms². */
+  const varies = new Float64Array(P);
   const ok = new Float64Array(P);
 
   const steps = Math.max(1, Math.round(s.seconds / STEP));
@@ -230,6 +232,7 @@ export function play(bp: Blueprint, s: Scenario): Timeline {
     for (let i = P - 1; i >= 0; i--) {
       const p = parts[i];
       let good = isDown(i) ? 0 : 1 - p.errorRate;
+      varies[i] = waitVaries(latency[i] - p.own, p.room / STEP);
       let time = 0;
       let held = 0;
       let longest = 0;
@@ -240,9 +243,10 @@ export function play(bp: Blueprint, s: Scenario): Timeline {
         // A loop back (a part not yet worked out this step) counts as nothing.
         const back = wire.to <= i;
         const answer = wire.network + (back ? 0 : total[wire.to]);
-        const one = back ? 1 : answer > wire.timeout ? 0 : through[w] * ok[wire.to];
+        const one = back ? 1 : inTime(answer, wire.timeout, varies[wire.to]) * through[w] * ok[wire.to];
         let tries = 1;
         for (let k = 1; k <= wire.retries; k++) tries += (1 - one) ** k;
+        if (!back) varies[i] += wire.calls * varies[wire.to];
         const between = retryDelay(one, wire.retries);
         time += wire.calls * (Math.min(answer, wire.timeout) * tries + between);
         // A call turned away is over at once, and frees its place.
@@ -292,9 +296,9 @@ export function play(bp: Blueprint, s: Scenario): Timeline {
         }
         b.to = until;
       }
-      // Over its limit, with at least a third of what arrives sent before.
+      // Full, with at least a third of what arrives sent before.
       const x = storm[i];
-      if (load[i] > p.room && repeats[i] >= 1 / 3) {
+      if (p.room < Infinity && full[i] >= 1 && repeats[i] >= 1 / 3) {
         if (x.from < 0) x.from = t;
         x.to = until;
         if (load[i] > x.most) [x.most, x.again] = [load[i], load[i] * repeats[i]];
@@ -358,7 +362,7 @@ export function play(bp: Blueprint, s: Scenario): Timeline {
     }
     const x = storm[i];
     if (x.to - x.from >= 1 && x.from >= 0) {
-      const alone = x.alone >= 1 ? ` For ${clock(x.alone)} of that, the retries alone kept it over its limit.` : "";
+      const alone = x.alone >= 1 ? ` For ${clock(x.alone)} of that, the retries alone kept it full.` : "";
       note(x.to >= s.seconds ? "error" : "warning", `Retry storm at ${p.name} ${when(x.from, x.to)}: at its worst ${rate(x.most / STEP)}/s arrived against a limit of ${rate(p.room / STEP)}, and ${rate(x.again / STEP)} of them were calls sent again.${alone}`, [p.id]);
     }
   });

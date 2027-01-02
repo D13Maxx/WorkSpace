@@ -70,7 +70,7 @@ assert.equal(tl.frames.at(-1).ok, 1);
 assert.ok(said(tl, "1,500 of 6,000") && said(tl, "between 0:20 and 0:50"), tl.notes.map((n) => n.text).join("\n"));
 
 // Overload: calls time out, and retries pile more on.
-const over = (retries, holds = 5000) => bp([part("users", "users"), part("api", "api", { capacity: 1000, holds }), part("db", "db", { capacity: 100 })], [wire("users", "api", "http"), wire("api", "db", "sql", { timeout: 2, ...(retries ? { retries } : {}) })]);
+const over = (retries, holds = 5000) => bp([part("users", "users"), part("api", "api", { capacity: 1000, holds }), part("db", "db", { capacity: 100 })], [wire("users", "api", "http"), wire("api", "db", "sql", { timeout: 1, ...(retries ? { retries } : {}) })]);
 const plain = play(over(0), run("spike"));
 const storm = play(over(3), run("spike"));
 assert.ok(max(storm, (f) => f.parts.db.load) > max(plain, (f) => f.parts.db.load) * 1.5, "retries add load");
@@ -85,6 +85,11 @@ assert.ok(storm.notes.some((n) => n.level === "error" && /^Retry storm at db fro
 const shielded = play(over(3, 200), run("spike"));
 assert.equal(shielded.frames.at(-1).ok, 1);
 assert.ok(said(shielded, "api was blocked from 0:2") && said(shielded, "waiting on db"));
+
+// Retries from further up: the database gets no more than it can do, but all of it is for no one.
+const fromUsers = play(bp([part("users", "users", { source: 80 }), part("api", "api"), part("db", "db", { capacity: 100 })], [wire("users", "api", "http", { retries: 1, timeout: 1 }), wire("api", "db", "sql")]), run("spike", 2));
+assert.equal(Math.round(fromUsers.frames.at(-1).ok), 0);
+for (const id of ["api", "db"]) assert.ok(fromUsers.notes.some((n) => n.text.startsWith(`Retry storm at ${id}`) && n.text.includes("to the end (2:00)")), fromUsers.notes.map((n) => n.text).join("\n"));
 
 // Blocked by a slow part, steadily: the same as the instant check, and no backlog without end.
 const behind = bp([part("users", "users"), part("web", "web"), part("api", "api"), part("slow", "external", { capacity: 500, latency: 6000, errorRate: 0 })], [wire("users", "web", "http"), wire("web", "api", "http"), wire("api", "slow", "http")]);
