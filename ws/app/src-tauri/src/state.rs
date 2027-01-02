@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::Manager;
 use tokio_util::sync::CancellationToken;
 use ws_context::{BackendId, ConvId, ModelCapabilities};
@@ -23,6 +24,15 @@ pub const LOCAL: &str = LOCAL_BACKEND_ID;
 
 /// The built-in backends, in the order the model picker should group them.
 pub const BUILT_IN: [&str; 3] = [ANTHROPIC, OPENAI, GEMINI];
+
+/// Whether Workspace saves a secret of its own under `name`. An endpoint by
+/// that name would be sent it as its key. Windows' store takes either case.
+pub fn has_own_secret(name: &str) -> bool {
+    BUILT_IN
+        .iter()
+        .chain(&[crate::github::ACCOUNT, ws_store::encryption::KEY_ACCOUNT])
+        .any(|own| own.eq_ignore_ascii_case(name))
+}
 
 /// Skills shipped inside Workspace, so they work with nothing installed: all of
 /// Ponytail, and the Understand-Anything skills that read an existing graph.
@@ -233,8 +243,7 @@ impl AppState {
             runner: crate::run::Runner::default(),
             terminals: crate::run::Terminals::default(),
             mcp: {
-                let late = mcp.clone();
-                tauri::async_runtime::spawn(async move { late.connect().await });
+                mcp.restart();
                 mcp
             },
             model_lists: Mutex::default(),
@@ -272,6 +281,18 @@ impl AppState {
             if let Some(token) = map.get(&conv) {
                 token.cancel();
             }
+        }
+    }
+
+    /// Stop every turn and give them a moment to end, for Workspace to quit:
+    /// each saves its reply and ends the command it was running.
+    pub fn stop_all(&self) {
+        if let Ok(map) = self.running.lock() {
+            map.values().for_each(CancellationToken::cancel);
+        }
+        let began = Instant::now();
+        while self.working() && began.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }
@@ -345,6 +366,13 @@ fn load_compat_configs(store: &Arc<Mutex<Store>>) -> Vec<CompatConfig> {
         Ok(rows) => rows
             .into_iter()
             .filter(|p| p.enabled && p.kind == "openai_compat")
+            .filter(|p| {
+                let taken = has_own_secret(p.id.as_str());
+                if taken {
+                    tracing::warn!(id = %p.id, "this endpoint's name is Workspace's own; add it again under another");
+                }
+                !taken
+            })
             .filter_map(|p| {
                 let base_url = p.base_url.clone().or_else(|| {
                     tracing::warn!(id = %p.id, "compatible endpoint has no base URL; skipping");
@@ -373,13 +401,15 @@ fn load_compat_configs(store: &Arc<Mutex<Store>>) -> Vec<CompatConfig> {
 /// rather than seeing each tool's schema.
 ///
 /// Serena starts language servers before it answers, which can take seconds.
-/// Connecting in the background keeps the window responsive; until it is
-/// done, no tools are offered.
+/// Connecting in the background keeps the window responsive; each server's
+/// tools are offered once it has answered.
 #[derive(Debug)]
 pub struct LateTools {
     pub config_path: std::path::PathBuf,
     tools: std::sync::RwLock<Option<CodeMode>>,
     status: Mutex<Vec<ServerStatus>>,
+    /// Ends the servers still starting, when Settings changed them.
+    round: Mutex<CancellationToken>,
 }
 
 impl LateTools {
@@ -388,18 +418,59 @@ impl LateTools {
             config_path,
             tools: std::sync::RwLock::new(None),
             status: Mutex::new(Vec::new()),
+            round: Mutex::default(),
         }
     }
 
     /// Stop the running servers and start what `mcp.json` (and Settings) now
-    /// list. A call already running finishes on the old ones.
-    pub async fn reconnect(&self) {
-        self.set_tools(None);
-        self.set_status(Vec::new());
-        self.connect().await;
+    /// list, in the background. A call already running finishes on the old ones.
+    pub fn restart(self: &Arc<Self>) {
+        let round = CancellationToken::new();
+        if let Ok(mut now) = self.round.lock() {
+            std::mem::replace(&mut *now, round.clone()).cancel();
+        }
+        let config = match self.config() {
+            Ok(c) => c,
+            // A broken file is shown in Settings, not swallowed.
+            Err(e) => {
+                let broken = ServerStatus {
+                    id: "mcp.json".to_owned(),
+                    tools: 0,
+                    error: Some(e.to_string()),
+                    starting: false,
+                };
+                return self.show(&round, None, vec![broken]);
+            }
+        };
+        let starting = config.mcp_servers.keys().map(|id| ServerStatus {
+            id: id.clone(),
+            tools: 0,
+            error: None,
+            starting: true,
+        });
+        self.show(&round, None, starting.collect());
+        if config.mcp_servers.is_empty() {
+            return;
+        }
+        let late = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let ready = |host, status| late.show(&round, Some(CodeMode::new(host)), status);
+            tokio::select! {
+                () = round.cancelled() => {}
+                _ = McpTools::connect_each(&config, ready) => {}
+            }
+        });
     }
 
-    fn set_tools(&self, tools: Option<CodeMode>) {
+    /// Show what `round` has come to, unless a later one has begun.
+    fn show(&self, round: &CancellationToken, tools: Option<CodeMode>, status: Vec<ServerStatus>) {
+        let Ok(mut now) = self.status.lock() else {
+            return;
+        };
+        if round.is_cancelled() {
+            return;
+        }
+        *now = status;
         if let Ok(mut t) = self.tools.write() {
             *t = tools;
         }
@@ -409,20 +480,9 @@ impl LateTools {
         self.tools.read().ok().and_then(|t| t.clone())
     }
 
-    async fn connect(&self) {
+    fn config(&self) -> Result<McpConfig, serde_json::Error> {
         let mut config = match std::fs::read_to_string(&self.config_path) {
-            Ok(text) => match McpConfig::parse(&text) {
-                Ok(c) => c,
-                Err(e) => {
-                    // A broken file is shown in Settings, not swallowed.
-                    self.set_status(vec![ServerStatus {
-                        id: "mcp.json".to_owned(),
-                        tools: 0,
-                        error: Some(e.to_string()),
-                    }]);
-                    return;
-                }
-            },
+            Ok(text) => McpConfig::parse(&text)?,
             Err(_) => McpConfig::default(), // no file: only what Settings turned on
         };
         if let Some(dir) = self.config_path.parent() {
@@ -433,18 +493,7 @@ impl LateTools {
                     .or_insert(server);
             }
         }
-        if config.mcp_servers.is_empty() {
-            return;
-        }
-        let (host, status) = McpTools::connect(&config).await;
-        self.set_tools(Some(CodeMode::new(host)));
-        self.set_status(status);
-    }
-
-    fn set_status(&self, status: Vec<ServerStatus>) {
-        if let Ok(mut s) = self.status.lock() {
-            *s = status;
-        }
+        Ok(config)
     }
 
     pub fn status(&self) -> Vec<ServerStatus> {
@@ -531,5 +580,65 @@ impl ws_core::ToolHost for LiveSkills {
     async fn call(&self, name: &str, args: serde_json::Value) -> ws_core::ToolOutput {
         let skills = self.current();
         ws_core::ToolHost::call(&*skills, name, args).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Tests may unwrap and expect: a panic is the failure report.
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn an_endpoint_saved_under_a_name_with_a_secret_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("ws.db")).unwrap();
+        for id in ["groq", "GitHub", "chat-encryption-key", "OpenAI"] {
+            store
+                .save_provider(&ws_store::StoredProvider {
+                    id: BackendId::new(id),
+                    kind: "openai_compat".to_owned(),
+                    display_name: id.to_owned(),
+                    base_url: Some("https://example.com/v1".to_owned()),
+                    extra_headers: std::collections::BTreeMap::new(),
+                    enabled: true,
+                })
+                .unwrap();
+        }
+        let used: Vec<_> = load_compat_configs(&Arc::new(Mutex::new(store)))
+            .into_iter()
+            .map(|c| c.id.to_string())
+            .collect();
+        assert_eq!(used, ["groq"]);
+    }
+
+    #[test]
+    fn restarting_the_tool_servers_drops_the_ones_still_starting() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mcp.json");
+        let late = Arc::new(LateTools::new(file.clone()));
+        let silent = r#"{"mcpServers": {"silent": {"command": "python", "args": ["-c", "import time; time.sleep(60)"]}}}"#;
+        std::fs::write(&file, silent).unwrap();
+        late.restart();
+        let status = late.status();
+        assert!(status[0].id == "silent" && status[0].starting, "{status:?}");
+
+        // Settings says so at once, and the new list does not wait for the old.
+        let fixed = r#"{"mcpServers": {"gone": {"command": "no-such-binary-ws"}}}"#;
+        std::fs::write(&file, fixed).unwrap();
+        late.restart();
+        let began = Instant::now();
+        while late.status()[0].starting {
+            assert!(began.elapsed() < Duration::from_secs(10), "still waiting");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let status = late.status();
+        assert_eq!(status.len(), 1, "{status:?}");
+        assert!(status[0].id == "gone" && status[0].error.is_some());
+
+        std::fs::write(&file, "{broken").unwrap();
+        late.restart();
+        assert_eq!(late.status()[0].id, "mcp.json");
     }
 }

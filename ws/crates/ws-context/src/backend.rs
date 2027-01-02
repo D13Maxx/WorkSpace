@@ -275,11 +275,12 @@ pub trait ChatBackend: Send + Sync + std::fmt::Debug {
         std::sync::Arc::new(crate::token::ByteEstimateCounter)
     }
 
-    /// Whether this backend sends `BackendRequest::tools` and reports tool calls.
+    /// Whether this backend sends `BackendRequest::tools` to `model` and
+    /// reports its tool calls.
     ///
     /// Off by default so each adapter opts in once it really encodes tools; a
     /// backend that does not gets tool history flattened to text instead.
-    fn supports_tools(&self) -> bool {
+    fn supports_tools(&self, _model: &ModelRef) -> bool {
         false
     }
 

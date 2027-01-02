@@ -95,7 +95,8 @@ export interface McpServer {
 
 export interface McpStatus {
   config_path: string;
-  servers: { id: string; tools: number; error: string | null }[];
+  /** `starting`: it has not answered yet. */
+  servers: { id: string; tools: number; error: string | null; starting: boolean }[];
 }
 
 export interface Thread {
@@ -242,6 +243,8 @@ export interface ModelOption {
   unprofiled: boolean;
   /** Its provider's own list has it; false for one known only from a saved profile, and for local ones. */
   listed: boolean;
+  /** False when it can only chat: its connection carries no tools, so it cannot work on files. */
+  tools: boolean;
 }
 
 /** The model last picked in a chat. Work that starts without one (a new
@@ -606,7 +609,7 @@ export const api = {
   removeMcpServer: (id: string) => invoke<void>("remove_mcp_server", { id }),
   /** Config pasted from a README; returns the names added. */
   addMcpServers: (text: string) => invoke<string[]>("add_mcp_servers", { text }),
-  restartMcp: () => invoke<McpStatus["servers"]>("restart_mcp"),
+  restartMcp: () => invoke<void>("restart_mcp"),
 
   undoEdit: (callId: string) => invoke<void>("undo_edit", { callId }),
 

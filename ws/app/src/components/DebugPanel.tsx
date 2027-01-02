@@ -3,6 +3,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { DebugSession, type Frame, type Variable } from "../dap";
+import { relativeTo } from "../paths";
 import type { OpenFile } from "./Explorer";
 import { I, Icon } from "./icons";
 
@@ -13,13 +14,6 @@ interface Props {
   runKey: number;
   onOpen: (file: OpenFile) => void;
   onClose: () => void;
-}
-
-/** `src/a.c` for `C:\proj\src\a.c` in root `C:\proj`; null outside it. */
-function relative(root: string, abs: string): string | null {
-  const r = root.replace(/[\\/]+$/, "").replace(/\\/g, "/").toLowerCase();
-  const a = abs.replace(/\\/g, "/");
-  return a.toLowerCase().startsWith(`${r}/`) ? a.slice(r.length + 1) : null;
 }
 
 export function DebugPanel({ root, path, runKey, onOpen, onClose }: Props) {
@@ -35,7 +29,7 @@ export function DebugPanel({ root, path, runKey, onOpen, onClose }: Props) {
 
   const show = (f: Frame) => {
     setFrame(f.id);
-    const rel = f.path ? relative(latest.current.root, f.path) : null;
+    const rel = f.path ? relativeTo(latest.current.root, f.path) : null;
     if (rel) latest.current.onOpen({ root: latest.current.root, path: rel, line: f.line });
     session.current
       ?.locals(f.id)

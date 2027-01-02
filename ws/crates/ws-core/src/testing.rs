@@ -187,7 +187,7 @@ impl ChatBackend for FakeBackend {
         self.profiles.capabilities(model)
     }
 
-    fn supports_tools(&self) -> bool {
+    fn supports_tools(&self, _model: &ModelRef) -> bool {
         self.tools
     }
 

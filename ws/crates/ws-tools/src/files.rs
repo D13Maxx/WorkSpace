@@ -87,8 +87,18 @@ pub fn read_text(root: &str, rel: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("{rel} is not a text file"))
 }
 
+/// Whether `part` is git's own folder or file, by any name Windows opens it
+/// by: in any case, with dots, spaces or a stream after it, or its short name.
+fn is_git(part: Component) -> bool {
+    let name = part.as_os_str().to_string_lossy().to_ascii_lowercase();
+    let name = name.split(':').next().unwrap_or_default();
+    matches!(name.trim_end_matches(['.', ' ']), ".git" | "git~1")
+}
+
 /// Where `rel` is, or would be once written: like `resolve`, but the file
-/// (and folders on the way to it) need not exist yet.
+/// (and folders on the way to it) need not exist yet. Never inside `.git`:
+/// git runs the programs its config and hooks name, so a file written there
+/// would be a command no one approved.
 pub fn resolve_for_write(root: &str, rel: &str) -> Result<PathBuf, String> {
     let rel_path = Path::new(rel);
     if rel.trim().is_empty()
@@ -108,8 +118,13 @@ pub fn resolve_for_write(root: &str, rel: &str) -> Result<PathBuf, String> {
         .find(|p| p.exists())
         .ok_or_else(|| format!("cannot open {rel}"))?;
     let real = existing.canonicalize().map_err(|e| e.to_string())?;
-    if !real.starts_with(&root) {
+    let Ok(inside) = real.strip_prefix(&root) else {
         return Err(format!("{rel} is not inside the project"));
+    };
+    if rel_path.components().chain(inside.components()).any(is_git) {
+        return Err(format!(
+            "{rel} is one of git's own files, which cannot be changed here"
+        ));
     }
     let rest = full.strip_prefix(existing).map_err(|e| e.to_string())?;
     Ok(if rest.as_os_str().is_empty() {
@@ -329,5 +344,41 @@ mod tests {
                 .contains("already exists")
         );
         assert!(create_dir(&root, "../outside").is_err());
+    }
+
+    #[test]
+    fn gits_own_files_are_never_written() {
+        let (_d, root) = project();
+        for git in [
+            ".git",
+            ".git/config",
+            ".git/hooks/pre-commit",
+            "src/.git",
+            "new/.git/config",
+            // Other names Windows opens the same folder by.
+            ".GIT/config",
+            ".git./config",
+            ".git /config",
+            "GIT~1/config",
+            ".git::$INDEX_ALLOCATION/config",
+        ] {
+            assert!(write_text(&root, git, "x").is_err(), "{git} was written");
+            assert!(create_file(&root, git).is_err(), "{git} was created");
+            assert!(create_dir(&root, git).is_err(), "{git} was made a folder");
+        }
+        crate::link_folder(
+            &Path::new(&root).join("link"),
+            &Path::new(&root).join(".git"),
+        );
+        assert!(write_text(&root, "link/config", "x").is_err());
+        for fine in [".gitignore", ".gitattributes", ".github/workflows/ci.yml"] {
+            write_text(&root, fine, "x").unwrap();
+        }
+        // A helper's copy lives inside .git; only what is below its top counts.
+        let copy = Path::new(&root).join(".git/ws-worktrees/w1");
+        std::fs::create_dir_all(&copy).unwrap();
+        let copy = copy.display().to_string();
+        write_text(&copy, "src/a.rs", "x").unwrap();
+        assert!(write_text(&copy, ".git", "gitdir: ../evil").is_err());
     }
 }

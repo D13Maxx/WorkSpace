@@ -35,7 +35,8 @@ use ws_context::{
     ChatBackend, ContextConfig, ContextSummary, ContextView, ConvId, Conversation, EventId,
     EventKind, HelperEntry, InlineBlob, Message, ModelProfiles, ModelRef, MsgId, MsgStatus, Part,
     ProviderOpaque, RenderedMessage, RenderedView, Role, StopReason, SummaryId, SummaryRequest,
-    TeamPost, TeamWhat, ViewMode, ViewPlan, build_view, summary_prompt,
+    TeamPost, TeamWhat, TransformNote, ViewMode, ViewPlan, build_view, input_budget,
+    summary_prompt,
 };
 use ws_store::{BlobStore, Draft, FileEdit, NewMessage, Store, TeamNote};
 
@@ -134,6 +135,22 @@ struct PendingCall {
     args: String,
 }
 
+/// The id Workspace keeps a call under: the provider's own, made unique. Some
+/// number calls from 0 in every chat or reply, or send no id, and edits,
+/// approvals, results and workers' copies are all found by it.
+fn unique_id(provider: &str) -> String {
+    format!("{}~{provider}", ulid::Ulid::generate())
+}
+
+/// The provider's own id in one from [`unique_id`], which is what it must get
+/// back. Chats from before have it as it is.
+fn provider_id(id: &str) -> &str {
+    match id.split_once('~') {
+        Some((unique, provider)) if ulid::Ulid::from_string(unique).is_ok() => provider,
+        _ => id,
+    }
+}
+
 const DROPPED: &str = "[output dropped to fit the context window]";
 
 /// Tell the UI what a helper just did, and keep it for the saved log.
@@ -172,14 +189,18 @@ fn clip(text: &str) -> String {
     }
 }
 
-/// Cut a helper's history that is over `budget` tokens (estimated) down to
-/// three quarters of it, by replacing the oldest tool results with a note.
-/// Well under, so it happens now and then: each cut changes the start of the
-/// prompt, and the provider's cache of it is lost. The newest message is never touched, since
-/// the model is about to read it.
-fn trim_history(messages: &mut [RenderedMessage], budget: u32) {
-    use ws_context::TokenCounter as _;
-    let count = |t: &str| ByteEstimateCounter.count_text(t);
+/// Cut messages that are over `budget` tokens down to three quarters of it, by
+/// replacing the oldest tool results with a note. Well under, so it happens
+/// now and then: each cut changes the start of the prompt, and the provider's
+/// cache of it is lost. The newest message is never touched, since the model
+/// is about to read it.
+// shortcut: only results are cut, so a turn that writes more than the window into files still outgrows it; cut old calls' arguments too if that shows up.
+fn trim_history<'a>(
+    messages: impl Iterator<Item = &'a mut Vec<Part>>,
+    budget: u32,
+    counter: &dyn ws_context::TokenCounter,
+) {
+    let count = |t: &str| counter.count_text(t);
     let size = |p: &Part| match p {
         Part::Text { text } => count(text),
         Part::ToolCall { args_json, .. } => count(args_json),
@@ -188,46 +209,71 @@ fn trim_history(messages: &mut [RenderedMessage], budget: u32) {
         }
         _ => 0,
     };
-    let mut total: u32 = messages.iter().flat_map(|m| &m.parts).map(size).sum();
-    if total <= budget {
-        return;
-    }
     let target = budget / 4 * 3;
-    let last = messages.len().saturating_sub(1);
-    for part in messages.iter_mut().take(last).flat_map(|m| &mut m.parts) {
-        if total <= target {
-            return;
+    let mut total = 0u32;
+    let mut older: Vec<&mut Vec<Part>> = Vec::new();
+    // Message by message, as the turn grew: a turn read again from the store
+    // at each step is then cut in the same places as the step before.
+    for newest in messages {
+        total = total.saturating_add(newest.iter().map(size).sum());
+        if total > budget {
+            for part in older.iter_mut().flat_map(|m| m.iter_mut()) {
+                if total <= target {
+                    break;
+                }
+                let was = size(part);
+                if let Part::ToolResult { content, .. } = part {
+                    *content = vec![Part::text(DROPPED)];
+                    total = (total - was.min(total)) + count(DROPPED);
+                }
+            }
         }
-        if let Part::ToolResult { content, .. } = part {
-            let was = size(&Part::ToolResult {
-                call_id: String::new(),
-                content: std::mem::take(content),
-                is_error: false,
-            });
-            *content = vec![Part::text(DROPPED)];
-            total = (total - was.min(total)) + count(DROPPED);
-        }
+        older.push(newest);
     }
 }
 
+/// Whether [`trim_history`] cut something out of this message.
+fn was_trimmed(m: &Message) -> bool {
+    m.parts.iter().any(|p| match p {
+        Part::ToolResult { content, .. } => {
+            matches!(&content[..], [Part::Text { text }] if text == DROPPED)
+        }
+        _ => false,
+    })
+}
+
 /// Start a reply, and give up on it if the model goes silent: a provider can
-/// keep a dead request's connection open for as long as it is waited on.
+/// keep a dead request's connection open for as long as it is waited on. Stop
+/// ends the wait too, as a cancelled reply with nothing in it.
 async fn start_reply(
     backend: &dyn ChatBackend,
     request: BackendRequest,
     cancel: &CancellationToken,
 ) -> std::result::Result<futures_util::stream::BoxStream<'static, BackendEvent>, BackendError> {
     use futures_util::StreamExt as _;
-    let Some(limit) = backend.quiet_limit() else {
-        return backend.stream(request, cancel.clone()).await;
-    };
+    let quiet_limit = backend.quiet_limit();
     let silent = BackendError::Silent {
         backend: backend.id(),
-        minutes: limit.as_secs() / 60,
+        minutes: quiet_limit.unwrap_or_default().as_secs() / 60,
     };
-    let stream = tokio::time::timeout(limit, backend.stream(request, cancel.clone()))
-        .await
-        .map_err(|_| silent.clone())??;
+    let too_long = async {
+        match quiet_limit {
+            Some(limit) => tokio::time::sleep(limit).await,
+            None => std::future::pending().await,
+        }
+    };
+    let stream = tokio::select! {
+        started = backend.stream(request, cancel.clone()) => started?,
+        () = too_long => return Err(silent),
+        () = cancel.cancelled() => {
+            let stop_reason = StopReason::Cancelled;
+            let stopped = BackendEvent::Done { stop_reason };
+            return Ok(futures_util::stream::iter([stopped]).boxed());
+        }
+    };
+    let Some(limit) = quiet_limit else {
+        return Ok(stream);
+    };
     Ok(futures_util::stream::unfold(Some(stream), move |stream| {
         let silent = silent.clone();
         async move {
@@ -517,7 +563,7 @@ impl Orchestrator {
             && self
                 .backends
                 .get(&target.backend)
-                .is_some_and(|b| b.supports_tools())
+                .is_some_and(|b| b.supports_tools(target))
     }
 
     /// Override how often an in-progress reply is checkpointed. Exists so
@@ -730,6 +776,11 @@ impl Orchestrator {
         team: bool,
     ) -> Result<BackendRequest> {
         answer_open_calls(&mut rendered.messages);
+        for part in rendered.messages.iter_mut().flat_map(|m| &mut m.parts) {
+            if let Part::ToolCall { call_id, .. } | Part::ToolResult { call_id, .. } = part {
+                *call_id = provider_id(call_id).to_owned();
+            }
+        }
         let mut blobs = BTreeMap::new();
         for part in rendered.messages.iter().flat_map(|m| &m.parts) {
             if let Part::Image { blob, mime, .. } = part {
@@ -822,7 +873,7 @@ impl Orchestrator {
         let outgoing = self.with_store(|s| Ok(s.outgoing_model(conv)?))?;
 
         for round in 0..=MAX_SUMMARY_ROUNDS {
-            let (path, summaries, system) = self.with_store(|s| {
+            let (mut path, summaries, system) = self.with_store(|s| {
                 let c = s
                     .get_conversation(conv)?
                     .ok_or_else(|| CoreError::ConversationNotFound(conv.to_string()))?;
@@ -840,6 +891,16 @@ impl Orchestrator {
                 (Some(s), Some(c)) => Some(format!("{s}\n\n{c}")),
                 (s, c) => s.or_else(|| c.map(str::to_owned)),
             };
+            // The view builder keeps all since the latest user message, which
+            // in a long turn is more than the model takes.
+            let system_tokens = system.as_deref().map_or(0, |s| counter.count_text(s));
+            if let Some(available) = input_budget(&caps, system_tokens, &self.cfg)
+                && let Some(turn) = path.iter().rposition(|m| m.role == Role::User)
+            {
+                let parts = path[turn..].iter_mut().map(|m| &mut m.parts);
+                let budget = self.cfg.compaction_trigger(available);
+                trim_history(parts, budget, counter.as_ref());
+            }
 
             let plan = build_view(BuildViewParams {
                 path: &path,
@@ -853,7 +914,12 @@ impl Orchestrator {
             })?;
 
             match plan {
-                ViewPlan::Ready(built) => return Ok((built.view, built.rendered)),
+                ViewPlan::Ready(mut built) => {
+                    let trimmed = path.iter().filter(|m| was_trimmed(m));
+                    let notes = trimmed.map(|m| TransformNote::ToolOutputDropped { message: m.id });
+                    built.view.transformations.extend(notes);
+                    return Ok((built.view, built.rendered));
+                }
                 ViewPlan::NeedsSummary(req) if round < MAX_SUMMARY_ROUNDS => {
                     let _ = events
                         .send(TurnEvent::Summarising {
@@ -1419,7 +1485,8 @@ impl Orchestrator {
             }),
         );
         ToolOutput::ok(format!(
-            "Started {agent} ({id}). It works in the background while you go on: call wait_for_team for its messages and its report."
+            "Started {agent} ({}). It works in the background while you go on: call wait_for_team for its messages and its report.",
+            provider_id(&id)
         ))
     }
 
@@ -1463,7 +1530,7 @@ impl Orchestrator {
                     n.to.as_deref()
                         .map(|t| format!(" (to {t})"))
                         .unwrap_or_default();
-                out.push_str(&format!("\n- from {}{to}: {}", n.from, n.text));
+                out.push_str(&format!("\n- from {}{to}: {}", shown(&n.from), n.text));
             }
             out.push_str("\n\n");
         }
@@ -1471,13 +1538,18 @@ impl Orchestrator {
             let how = if r.is_error { "failed" } else { "reported" };
             out.push_str(&format!(
                 "{} ({}) {how}:\n{}\n\n",
-                r.agent, r.dispatch, r.text
+                r.agent,
+                provider_id(&r.dispatch),
+                r.text
             ));
         }
         if running.is_empty() {
             out.push_str("No one is working now.");
         } else {
-            let names: Vec<String> = running.iter().map(|(d, a)| format!("{a} ({d})")).collect();
+            let names: Vec<String> = running
+                .iter()
+                .map(|(d, a)| format!("{a} ({})", provider_id(d)))
+                .collect();
             out.push_str(&format!("Still working: {}.", names.join(", ")));
         }
         ToolOutput::ok(out)
@@ -2101,7 +2173,8 @@ impl Orchestrator {
             if cancel.is_cancelled() {
                 return ToolOutput::error("cancelled by the user");
             }
-            trim_history(&mut messages, budget);
+            let parts = messages.iter_mut().map(|m| &mut m.parts);
+            trim_history(parts, budget, &ByteEstimateCounter);
             // Between steps only, so it follows a tool result and never splits the prompt.
             if messages.last().is_some_and(|m| m.role == Role::Tool) {
                 let notes = self.channel.unread(conv, &me, &mut seen);
@@ -2116,7 +2189,8 @@ impl Orchestrator {
                             format!(
                                 "
 - from {}{to}: {}",
-                                n.from, n.text
+                                shown(&n.from),
+                                n.text
                             )
                         })
                         .collect();
@@ -2348,10 +2422,8 @@ impl Orchestrator {
 
             let mut results = Vec::with_capacity(calls.len());
             for c in calls {
-                // Providers number calls their own way, and two helpers can both
-                // say "call_0": approvals and saved edits are keyed by this id.
                 let scoped = PendingCall {
-                    call_id: format!("{me}:{}", c.call_id),
+                    call_id: format!("{me}:{}", unique_id(&c.call_id)),
                     name: c.name.clone(),
                     args: c.args.clone(),
                 };
@@ -2716,6 +2788,10 @@ impl Orchestrator {
             stop = StopReason::Cancelled;
         }
 
+        for c in &mut calls {
+            c.call_id = unique_id(&c.call_id);
+        }
+
         let status = match (&failure, &stop) {
             (Some(reason), _) => MsgStatus::Failed {
                 reason: reason.clone(),
@@ -2910,6 +2986,14 @@ fn memory_from_json(json: &str) -> Option<Vec<RenderedMessage>> {
     )
 }
 
+/// A sender as the team reads it, with the id the lead knows its dispatch by.
+fn shown(from: &str) -> String {
+    match from.rsplit_once(" (") {
+        Some((agent, dispatch)) => format!("{agent} ({}", provider_id(dispatch)),
+        None => from.to_owned(),
+    }
+}
+
 /// A helper's agent name and dispatch id, from the "agent (dispatch id)" that
 /// run_agent_steps names it by.
 fn sender(from: &str) -> (&str, &str) {
@@ -2999,11 +3083,16 @@ mod tests {
         }
     }
 
+    fn trim(messages: &mut [RenderedMessage], budget: u32) {
+        let parts = messages.iter_mut().map(|m| &mut m.parts);
+        trim_history(parts, budget, &ByteEstimateCounter);
+    }
+
     #[test]
     fn the_oldest_tool_results_go_first_and_the_newest_message_stays() {
         let big = "x".repeat(30_000); // about 11k tokens each
         let mut messages = vec![result(&big); 5];
-        trim_history(&mut messages, 50_000);
+        trim(&mut messages, 50_000);
         assert_eq!(text_of(&messages[0]), DROPPED, "oldest is dropped");
         assert_eq!(text_of(&messages[1]), DROPPED, "with room to spare");
         assert_eq!(
@@ -3016,10 +3105,10 @@ mod tests {
         // So the next steps leave the start, and the cache of it, alone.
         messages.push(result(&big));
         let before = messages.clone();
-        trim_history(&mut messages, 50_000);
+        trim(&mut messages, 50_000);
         assert_eq!(messages, before);
 
-        trim_history(&mut messages, 1);
+        trim(&mut messages, 1);
         assert_eq!(text_of(&messages[4]), DROPPED);
         assert_eq!(text_of(&messages[5]).len(), 30_000, "never the newest");
     }
@@ -3027,7 +3116,7 @@ mod tests {
     #[test]
     fn a_history_that_fits_is_left_alone() {
         let mut messages = vec![result("small"), result("small")];
-        trim_history(&mut messages, 10_000);
+        trim(&mut messages, 10_000);
         assert_eq!(text_of(&messages[0]), "small");
     }
 }

@@ -26,6 +26,8 @@ pub struct OpenAiDecoder {
     output: Vec<Value>,
     /// Index among provider-native items only, for replay ordering.
     opaque_position: u32,
+    /// Whether the model called a function, which no status says.
+    called: bool,
     input_tokens: u32,
     output_tokens: u32,
     details: UsageDetails,
@@ -42,6 +44,7 @@ impl OpenAiDecoder {
             model_id: model_id.into(),
             output: Vec::new(),
             opaque_position: 0,
+            called: false,
             input_tokens: 0,
             output_tokens: 0,
             details: UsageDetails::default(),
@@ -144,6 +147,20 @@ impl OpenAiDecoder {
         // incomplete input on the next turn.
         self.output.push(item.clone());
 
+        // A call is whole here, so its streamed pieces are not needed.
+        if item_type == "function_call" {
+            self.started = true;
+            self.called = true;
+            let field = |name: &str| {
+                let text = item.get(name).and_then(Value::as_str);
+                text.unwrap_or_default().to_owned()
+            };
+            return vec![BackendEvent::ToolCallDelta {
+                call_id: field("call_id"),
+                name: Some(field("name")),
+                args_delta: field("arguments"),
+            }];
+        }
         if item_type != "reasoning" {
             return Vec::new();
         }
@@ -199,6 +216,7 @@ impl OpenAiDecoder {
         self.stop_reason = Some(match reason {
             Some("max_output_tokens") => StopReason::MaxTokens,
             Some(other) => StopReason::Other(other.to_owned()),
+            None if self.called => StopReason::ToolUse,
             None => StopReason::EndTurn,
         });
 

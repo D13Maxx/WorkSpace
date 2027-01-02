@@ -4,11 +4,18 @@
 //! Writes go through `file_for`, so every one is snapshotted and shown as a
 //! diff with Undo. Commands cannot be tracked that way, so they always ask.
 
+#[cfg(unix)]
+use process_wrap::tokio::ProcessGroup;
+use process_wrap::tokio::{ChildWrapper, CommandWrap};
+#[cfg(windows)]
+use process_wrap::tokio::{CreationFlags, JobObject};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
+#[cfg(windows)]
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use ws_context::ToolSpec;
 use ws_core::{ToolHost, ToolOutput};
 
@@ -340,6 +347,33 @@ pub fn shell(command: &str) -> tokio::process::Command {
     }
 }
 
+/// Start `cmd` as one with everything it starts in turn: `start_kill` ends
+/// them all, however deep. Killing the shell alone would leave them running.
+///
+/// # Errors
+/// The command cannot be started.
+pub fn spawn_group(cmd: tokio::process::Command) -> std::io::Result<Box<dyn ChildWrapper>> {
+    let mut cmd = CommandWrap::from(cmd);
+    #[cfg(windows)]
+    cmd.wrap(CreationFlags(CREATE_NO_WINDOW)).wrap(JobObject);
+    #[cfg(unix)]
+    cmd.wrap(ProcessGroup::leader());
+    cmd.spawn()
+}
+
+/// A command under way. Dropped before it ends, as when the user presses
+/// Stop, it is ended with everything it started.
+struct Running(Box<dyn ChildWrapper>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // No id: it has ended, and what it left running (a server) may go on.
+        if self.0.id().is_some() {
+            let _ = self.0.start_kill();
+        }
+    }
+}
+
 async fn run_command(
     root: &str,
     command: &str,
@@ -371,19 +405,21 @@ async fn run_command(
 /// waited for, though it may keep the output open as long as it lives.
 async fn run_to_end(mut cmd: tokio::process::Command, limit: Duration) -> ToolOutput {
     let piped = std::process::Stdio::piped;
-    let mut child = match cmd.stdout(piped()).stderr(piped()).spawn() {
-        Ok(child) => child,
+    cmd.stdout(piped()).stderr(piped());
+    let mut running = match spawn_group(cmd) {
+        Ok(child) => Running(child),
         Err(e) => return ToolOutput::error(format!("could not run it: {e}")),
     };
-    let (stdout, read_out) = collect(child.stdout.take());
-    let (stderr, read_err) = collect(child.stderr.take());
-    let ended = tokio::time::timeout(limit, child.wait()).await;
+    let child = &mut running.0;
+    let (stdout, read_out) = collect(child.stdout().take());
+    let (stderr, read_err) = collect(child.stderr().take());
+    // The command itself, not the whole group: a server may outlive it.
+    let ended = tokio::time::timeout(limit, child.inner_mut().wait()).await;
+    if ended.is_err() {
+        let _ = child.start_kill();
+    }
     let _ = tokio::time::timeout(LAST_OUTPUT, async { tokio::join!(read_out, read_err) }).await;
-    let printed = |b: &Mutex<Vec<u8>>| {
-        b.lock()
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .unwrap_or_default()
-    };
+    let printed = |p: &Mutex<Printed>| p.lock().map(|p| p.text()).unwrap_or_default();
     let said = format!(
         "--- stdout ---\n{}\n--- stderr ---\n{}",
         printed(&stdout),
@@ -406,13 +442,55 @@ async fn run_to_end(mut cmd: tokio::process::Command, limit: Duration) -> ToolOu
     }
 }
 
+/// How much of each of a command's outputs is kept, in bytes: less than the
+/// model is shown of a result, which is cut at its end, and the end is where a
+/// build says what went wrong.
+const KEEP_START: usize = 20_000;
+const KEEP_END: usize = 30_000;
+
+/// What a command printed: the start and the end of it, so one that prints
+/// without stopping cannot fill the memory.
+#[derive(Debug, Default)]
+struct Printed {
+    start: Vec<u8>,
+    end: Vec<u8>,
+    left_out: usize,
+}
+
+impl Printed {
+    fn push(&mut self, bytes: &[u8]) {
+        let (start, rest) = bytes.split_at(bytes.len().min(KEEP_START - self.start.len()));
+        self.start.extend_from_slice(start);
+        self.end.extend_from_slice(rest);
+        // At twice the size, so it is moved now and then, not at every read.
+        if self.end.len() > KEEP_END * 2 {
+            let cut = self.end.len() - KEEP_END;
+            self.end.drain(..cut);
+            self.left_out += cut;
+        }
+    }
+
+    fn text(&self) -> String {
+        let cut = self.end.len().saturating_sub(KEEP_END);
+        let (start, end) = (&self.start, &self.end[cut..]);
+        match self.left_out + cut {
+            0 => String::from_utf8_lossy(&[start, end].concat()).into_owned(),
+            left_out => format!(
+                "{}\n[… {left_out} bytes left out …]\n{}",
+                String::from_utf8_lossy(start),
+                String::from_utf8_lossy(end)
+            ),
+        }
+    }
+}
+
 /// Gather what comes out of `pipe` for as long as the buffer is held. After
 /// that it is still read, and dropped: a server left running would fail on a
 /// closed or a full pipe.
 fn collect(
     pipe: Option<impl AsyncRead + Unpin + Send + 'static>,
-) -> (Arc<Mutex<Vec<u8>>>, tokio::task::JoinHandle<()>) {
-    let all = Arc::new(Mutex::new(Vec::new()));
+) -> (Arc<Mutex<Printed>>, tokio::task::JoinHandle<()>) {
+    let all = Arc::new(Mutex::new(Printed::default()));
     let held = Arc::downgrade(&all);
     let reading = tokio::spawn(async move {
         let Some(mut pipe) = pipe else { return };
@@ -421,7 +499,7 @@ fn collect(
             if let Some(all) = held.upgrade()
                 && let Ok(mut all) = all.lock()
             {
-                all.extend_from_slice(&chunk[..n]);
+                all.push(&chunk[..n]);
             }
         }
     });
@@ -952,20 +1030,7 @@ mod tests {
 ",
         )
         .unwrap();
-        let link = project.path().join("out");
-        // A junction on Windows: the usual link there, and it needs no admin rights.
-        #[cfg(windows)]
-        let made = std::process::Command::new("cmd")
-            .arg("/C")
-            .arg("mklink")
-            .arg("/J")
-            .arg(&link)
-            .arg(outside.path())
-            .output()
-            .is_ok_and(|o| o.status.success());
-        #[cfg(not(windows))]
-        let made = std::os::unix::fs::symlink(outside.path(), &link).is_ok();
-        assert!(made, "could not create the link");
+        crate::link_folder(&project.path().join("out"), outside.path());
         let root = project.path().display().to_string();
         let found = search(&root, "", "password").unwrap();
         assert_eq!(found, "a.txt:1: password here too", "{found}");
@@ -1036,26 +1101,79 @@ mod tests {
     #[tokio::test]
     async fn a_command_returns_when_it_ends_though_its_server_goes_on() {
         let command = if cfg!(windows) {
-            "start /b ping -n 6 127.0.0.1 & echo started"
+            r#"start /b cmd /c "ping -n 5 127.0.0.1 & echo up > up.txt" & echo started"#
         } else {
-            "sleep 5 & echo started"
+            "(sleep 4; echo up > up.txt) & echo started"
         };
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = shell(command);
+        cmd.current_dir(dir.path());
         let start = std::time::Instant::now();
-        let r = run_to_end(shell(command), Duration::from_secs(60)).await;
+        let r = run_to_end(cmd, Duration::from_secs(60)).await;
         assert!(!r.is_error && r.text.contains("started"), "{}", r.text);
         let took = start.elapsed();
         assert!(took < Duration::from_secs(3), "{took:?}");
+        while !dir.path().join("up.txt").exists() {
+            assert!(start.elapsed() < Duration::from_secs(20), "it was ended");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     #[tokio::test]
-    async fn all_of_a_long_output_is_kept() {
+    async fn a_long_output_keeps_its_start_and_its_end() {
         let command = if cfg!(windows) {
             "for /L %i in (1,1,20000) do @echo line %i"
         } else {
             "i=1; while [ $i -le 20000 ]; do echo line $i; i=$((i+1)); done"
         };
         let r = run_to_end(shell(command), Duration::from_secs(60)).await;
-        assert_eq!(r.text.matches("line ").count(), 20000);
+        let lines: Vec<&str> = r.text.lines().map(str::trim_end).collect();
+        assert!(lines.contains(&"line 1") && lines.contains(&"line 20000"));
+        // So both reach the model: a longer result loses its end on the way.
+        assert!(r.text.len() < 60_000, "{}", r.text.len());
+        assert!(r.text.contains("bytes left out"));
+
+        // However much comes, this much at most is ever held.
+        let endless = tokio::io::repeat(b'x').take(20_000_000);
+        let (printed, reading) = collect(Some(endless));
+        reading.await.unwrap();
+        let p = printed.lock().unwrap();
+        assert!(p.end.capacity() <= KEEP_END * 4, "{}", p.end.capacity());
+        assert_eq!(p.left_out + p.start.len() + p.end.len(), 20_000_000);
+    }
+
+    /// Stop drops the call: the program the command started must end too, not
+    /// only the shell it was started from.
+    #[tokio::test]
+    async fn stopping_a_command_ends_what_it_started() {
+        let slow = if cfg!(windows) {
+            r#"cmd /c "ping -n 3 127.0.0.1 >nul & echo late > late.txt" & echo done"#
+        } else {
+            "sh -c 'sleep 2; echo late > late.txt'; echo done"
+        };
+        let in_bash = "sh -c 'sleep 2; echo late > late.txt'; echo done";
+        let bash = git_bash();
+        let mut ways = vec![(slow, None)];
+        ways.extend(bash.as_deref().map(|b| (in_bash, Some(b))));
+        for (command, bash) in ways {
+            let stopped = tempfile::tempdir().unwrap();
+            let root = stopped.path().to_str().unwrap();
+            let call = run_command(root, command, bash, None);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(700), call)
+                    .await
+                    .is_err()
+            );
+            // Out of time is the same, and waits until it is done.
+            let late = tempfile::tempdir().unwrap();
+            let mut cmd = shell(slow);
+            cmd.current_dir(late.path());
+            let r = run_to_end(cmd, Duration::from_millis(700)).await;
+            assert!(r.is_error);
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            assert!(!stopped.path().join("late.txt").exists(), "{command}");
+            assert!(!late.path().join("late.txt").exists(), "out of time");
+        }
     }
 
     #[tokio::test]

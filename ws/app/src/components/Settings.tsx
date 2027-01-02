@@ -574,6 +574,7 @@ export function ModelGroups({ models, suffix }: { models: ModelOption[]; suffix?
           {list.map((m) => (
             <option key={`${m.backend}/${m.model_id}`} value={`${m.backend}/${m.model_id}`}>
               {m.display_name}
+              {m.tools ? "" : " (chat only)"}
               {suffix?.(m)}
             </option>
           ))}

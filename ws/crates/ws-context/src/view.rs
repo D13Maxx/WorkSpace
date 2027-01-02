@@ -65,6 +65,10 @@ pub enum TransformNote {
     ToolsFlattened {
         message: MsgId,
     },
+    /// What a tool gave early in a long turn, left out to make room.
+    ToolOutputDropped {
+        message: MsgId,
+    },
     LeadingAssistantTrimmed {
         message: MsgId,
     },
@@ -391,6 +395,21 @@ fn assemble(
     }
 }
 
+/// Tokens a view may take in `caps`' window beside a system prompt of
+/// `system_tokens`; `None` when nothing is left for it.
+#[must_use]
+pub fn input_budget(
+    caps: &ModelCapabilities,
+    system_tokens: u32,
+    cfg: &ContextConfig,
+) -> Option<u32> {
+    caps.context_window
+        .checked_sub(caps.max_output_tokens)?
+        .checked_sub(system_tokens)?
+        .checked_sub(cfg.safety_margin(caps.context_window))
+        .filter(|v| *v > 0)
+}
+
 /// Build the view a target model should receive for the current path.
 ///
 /// Returns `NeedsSummary` when history must be compressed; the orchestrator
@@ -410,21 +429,14 @@ pub fn build_view(p: BuildViewParams<'_>) -> Result<ViewPlan, ContextError> {
         .rposition(|m| m.role == Role::User)
         .ok_or(ContextError::NoUserMessage)?;
 
-    let margin = p.cfg.safety_margin(p.caps.context_window);
     let system_tokens = p.system_prompt.map_or(0, |s| p.counter.count_text(s));
-    let available = p
-        .caps
-        .context_window
-        .checked_sub(p.caps.max_output_tokens)
-        .and_then(|v| v.checked_sub(system_tokens))
-        .and_then(|v| v.checked_sub(margin))
-        .filter(|v| *v > 0)
-        .ok_or_else(|| ContextError::NoInputBudget {
+    let available =
+        input_budget(p.caps, system_tokens, p.cfg).ok_or_else(|| ContextError::NoInputBudget {
             target: p.target.clone(),
             context_window: p.caps.context_window,
             max_output: p.caps.max_output_tokens,
             system_tokens,
-            margin,
+            margin: p.cfg.safety_margin(p.caps.context_window),
         })?;
 
     // Step 2: does the whole path fit verbatim, opaque blocks included?

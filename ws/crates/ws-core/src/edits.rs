@@ -72,6 +72,11 @@ pub fn restore(path: &Path, bytes: Option<&[u8]>) -> std::io::Result<()> {
     // and lose the data, leaving an empty file.
     let written = (|| {
         let mut file = std::fs::File::create(&tmp)?;
+        // This replaces the old file, so it takes over who may read and run it.
+        #[cfg(unix)]
+        if let Ok(old) = std::fs::metadata(path) {
+            file.set_permissions(old.permissions())?;
+        }
         std::io::Write::write_all(&mut file, bytes)?;
         file.sync_all()
     })();
@@ -136,5 +141,18 @@ mod tests {
             0,
             "no temp file left"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_script_can_still_run_after_an_edit() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("run.sh");
+        std::fs::write(&p, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o750)).unwrap();
+        restore(&p, Some(b"#!/bin/sh\necho hi\n")).unwrap();
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o750);
     }
 }

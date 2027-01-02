@@ -126,6 +126,15 @@ impl ChatBackend for GeminiBackend {
         self.profiles.capabilities(model)
     }
 
+    /// Gemini's chat models. The key lists others that answer any request with
+    /// tools in it with an error, and go on as chat only.
+    fn supports_tools(&self, model: &ModelRef) -> bool {
+        // shortcut: by name, as the list does not say; use a field if it ever does.
+        !["gemma", "image", "tts"]
+            .iter()
+            .any(|kind| model.model_id.contains(kind))
+    }
+
     async fn stream(
         &self,
         request: BackendRequest,
@@ -274,5 +283,14 @@ mod tests {
         let backend = BackendId::new("gemini");
         assert!(parse_model_list(&backend, &serde_json::json!({})).is_empty());
         assert!(parse_model_list(&backend, &serde_json::json!({"models": 7})).is_empty());
+    }
+
+    #[test]
+    fn only_geminis_chat_models_are_sent_tools() {
+        let id = BackendId::new("gemini");
+        let backend = GeminiBackend::new(id.clone(), Arc::new(ws_context::DefaultProfiles));
+        let tools = |m: &str| backend.supports_tools(&ModelRef::new(id.clone(), m));
+        assert!(tools("gemini-2.5-flash") && tools("gemini-3-pro-preview"));
+        assert!(!tools("gemma-3-27b-it") && !tools("gemini-2.5-flash-image"));
     }
 }

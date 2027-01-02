@@ -11,6 +11,8 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use ws_context::{BackendRequest, Part, RenderedMessage, Role};
 
+use crate::result_text;
+
 /// Content blocks use different type names on input and output, so a message
 /// being *sent* and the same message coming *back* are not interchangeable.
 fn input_text_kind(role: Role) -> &'static str {
@@ -24,7 +26,6 @@ fn role_str(role: Role) -> &'static str {
     match role {
         Role::Assistant => "assistant",
         Role::System => "system",
-        // Tool results are carried as user content until M2 adds tool calling.
         Role::User | Role::Tool => "user",
     }
 }
@@ -66,6 +67,7 @@ fn encode_part(part: &Part, req: &BackendRequest, role: Role) -> Option<Value> {
             "text": format!("[File \"{name}\" is not readable by this model]"),
         })),
 
+        // Items of their own, beside the message: see `push_message`.
         Part::ToolCall { .. } | Part::ToolResult { .. } => None,
     }
 }
@@ -98,13 +100,34 @@ fn push_message(input: &mut Vec<Value>, msg: &RenderedMessage, req: &BackendRequ
         .iter()
         .filter_map(|p| encode_part(p, req, msg.role))
         .collect();
-    if content.is_empty() {
-        return;
+    if !content.is_empty() {
+        input.push(json!({
+            "type": "message",
+            "role": role_str(msg.role),
+            "content": content,
+        }));
     }
-    input.push(json!({
-        "type": "message",
-        "role": role_str(msg.role),
-        "content": content,
+    input.extend(msg.parts.iter().filter_map(|part| match part {
+        Part::ToolCall {
+            call_id,
+            name,
+            args_json,
+        } => Some(json!({
+            "type": "function_call",
+            "call_id": call_id,
+            "name": name,
+            "arguments": args_json,
+        })),
+        Part::ToolResult {
+            call_id,
+            content,
+            is_error,
+        } => Some(json!({
+            "type": "function_call_output",
+            "call_id": call_id,
+            "output": result_text(content, *is_error),
+        })),
+        _ => None,
     }));
 }
 
@@ -131,6 +154,16 @@ pub fn build_body(req: &BackendRequest, stream: bool) -> Value {
         if !system.is_empty() {
             body["instructions"] = json!(system);
         }
+    }
+
+    if !req.tools.is_empty() {
+        // Not strict: that wants every property listed as required, which
+        // tools' own schemas (a tool server's above all) do not do.
+        body["tools"] = req
+            .tools
+            .iter()
+            .map(|t| json!({"type": "function", "name": t.name, "description": t.description, "parameters": t.input_schema, "strict": false}))
+            .collect();
     }
 
     // Reasoning settings only apply to models that reason; sending them to a

@@ -31,6 +31,7 @@ import { emit, emitTo, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { api, ask, claudeFirst, preferredModel, type ModelOption, type SandboxReport } from "../api";
+import { absolute, splitFile } from "../paths";
 import {
   buildConnectorFree,
   buildPartFree,
@@ -262,7 +263,7 @@ export function BlueprintWindow({ root, path, dir }: { root: string | null; path
         header={(actions) => (
           <header>
             {file ? (
-              <code title={file.root + "\\" + file.path.replace(/\//g, "\\")}>{file.path}</code>
+              <code title={absolute(file.root, file.path)}>{file.path}</code>
             ) : (
               <code className="muted">Untitled (not saved yet)</code>
             )}
@@ -749,13 +750,12 @@ function Editor({ file, dir, version, header, onBuild, onDirty, onSaved, onSourc
     if (!target) {
       const picked = await saveDialog({
         title: "Save blueprint",
-        defaultPath: dir ? `${dir.replace(/[\\/]+$/, "")}\\${fileName(drawing.name)}` : fileName(drawing.name),
+        defaultPath: dir ? absolute(dir, fileName(drawing.name)) : fileName(drawing.name),
         filters: [{ name: "Blueprint", extensions: ["blueprint"] }],
       });
       if (!picked) return null;
       const full = /\.blueprint$/i.test(picked) ? picked : `${picked}.blueprint`;
-      const cut = Math.max(full.lastIndexOf("\\"), full.lastIndexOf("/"));
-      target = { root: full.slice(0, cut), path: full.slice(cut + 1) };
+      target = splitFile(full);
     }
     setSaving(true);
     try {

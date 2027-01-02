@@ -52,3 +52,34 @@ pub fn find_all(name: &str, path: &OsStr) -> Vec<PathBuf> {
         .filter(|p| p.is_file())
         .collect()
 }
+
+/// A link to the folder `to`, for tests of what a link must not reach.
+#[cfg(test)]
+pub(crate) fn link_folder(at: &std::path::Path, to: &std::path::Path) {
+    // A junction on Windows: the usual link there, and it needs no admin rights.
+    #[cfg(windows)]
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(at)
+        .arg(to)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    #[cfg(not(windows))]
+    let made = std::os::unix::fs::symlink(to, at).is_ok();
+    assert!(made, "could not create the link");
+}
+
+/// A git hook at `at` that leaves a file named `ran` where it runs, for tests
+/// that it does not.
+#[cfg(test)]
+pub(crate) fn write_hook(at: &std::path::Path) {
+    let written = at
+        .parent()
+        .is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
+        && std::fs::write(at, "#!/bin/sh\necho > ran\n").is_ok();
+    #[cfg(unix)]
+    let written = written
+        && std::fs::set_permissions(at, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .is_ok();
+    assert!(written, "could not write the hook");
+}

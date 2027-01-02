@@ -28,7 +28,8 @@ import DOMPurify from "dompurify";
 import { api } from "./api";
 import { customLanguage, customLanguagesLoaded } from "./customLanguages";
 import { hasDraft } from "./components/FileViewer";
-import { applyTextEdits, editsByUri, relativeTo, uriPath, type TextEdit } from "./lspEdits";
+import { applyTextEdits, editsByUri, uriPath, type TextEdit } from "./lspEdits";
+import { relativeTo } from "./paths";
 
 /** File type → [which server handles it, the LSP language id]. */
 const LANGS: Record<string, [string, string]> = {

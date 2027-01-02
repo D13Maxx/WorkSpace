@@ -82,22 +82,31 @@ pub fn need_you(app: &AppHandle) {
 }
 
 /// After a turn ends: quit if the window was hidden and nothing else runs.
+/// Blueprint windows stay open meanwhile, so unsaved work in one brings the
+/// main window back instead: closing that asks.
 pub fn quit_if_done(app: &AppHandle) {
     let hidden = app
         .get_webview_window("main")
         .is_some_and(|w| !w.is_visible().unwrap_or(true));
     let working = app.try_state::<AppState>().is_some_and(|s| s.working());
-    if hidden && !working {
+    if !hidden || working {
+        return;
+    }
+    if crate::blueprint::unsaved_blueprints(app.clone()).is_ok_and(|n| n > 0) {
+        show_main(app);
+    } else {
         quit_now(app);
     }
 }
 
-/// Stop helpers' tools and terminals, then exit. Running turns stop; what
-/// they wrote so far is already saved.
+/// Stop everything Workspace started (agents and their commands, terminals,
+/// the Workshop's sandbox), then exit.
 pub fn quit_now(app: &AppHandle) {
     crate::bridge::stop_all();
     if let Some(state) = app.try_state::<AppState>() {
         state.terminals.close_all();
+        state.stop_all();
     }
+    crate::sandbox::stop_and_wait();
     app.exit(0);
 }

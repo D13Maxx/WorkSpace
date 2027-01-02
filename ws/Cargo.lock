@@ -6922,6 +6922,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "ulid",
  "ws-context",
  "ws-store",
 ]
@@ -7029,6 +7030,7 @@ name = "ws-tools"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "process-wrap",
  "regex",
  "serde",
  "serde_json",
@@ -7036,6 +7038,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "trash",
+ "windows",
  "ws-context",
  "ws-core",
 ]

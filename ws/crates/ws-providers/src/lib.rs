@@ -28,3 +28,17 @@ pub use stream::StreamDecoder;
 pub(crate) fn is_conversation(req: &ws_context::BackendRequest) -> bool {
     !req.tools.is_empty() || req.view.messages.len() > 1
 }
+
+/// A tool result for an API with no error flag: plain text, an error marked.
+pub(crate) fn result_text(content: &[ws_context::Part], is_error: bool) -> String {
+    let body = content
+        .iter()
+        .filter_map(ws_context::Part::as_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if is_error {
+        format!("Error: {body}")
+    } else {
+        body
+    }
+}

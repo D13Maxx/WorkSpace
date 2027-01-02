@@ -66,6 +66,34 @@ async fn a_server_that_will_not_start_is_reported_not_fatal() {
     assert_eq!(host.specs().len(), 2);
 }
 
+/// One that never answers, like `npx` asking whether to go on.
+#[tokio::test]
+async fn a_silent_server_holds_up_none_of_the_others() {
+    // Named to come before "fake".
+    let silent =
+        r#", "a-silent": {"command": "python", "args": ["-c", "import time; time.sleep(60)"]}"#;
+    let config = config("", silent);
+    let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+    let starting = McpTools::connect_each(&config, |host, status| {
+        let _ = tell.send((host.specs().len(), status));
+    });
+    let first = async {
+        tokio::select! {
+            _ = starting => panic!("the silent one never answers"),
+            first = told.recv() => first.unwrap(),
+        }
+    };
+    let (tools, status) = tokio::time::timeout(std::time::Duration::from_secs(20), first)
+        .await
+        .expect("the others wait for the silent one");
+    assert_eq!(tools, 2, "the healthy server's tools are there already");
+    let of = |id: &str| status.iter().find(|s| s.id == id).unwrap();
+    assert!(
+        of("a-silent").starting && !of("fake").starting,
+        "{status:?}"
+    );
+}
+
 #[tokio::test]
 async fn an_editing_call_names_its_file_inside_the_project() {
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_server.py").replace('\\', "/");

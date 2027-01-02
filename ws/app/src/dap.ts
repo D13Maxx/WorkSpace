@@ -5,6 +5,7 @@
 import { api } from "./api";
 import { repeatStop, type LastStop } from "./debugStops";
 import { allBreakpoints, onBreakpoints } from "./breakpoints";
+import { absolute } from "./paths";
 
 export interface Frame {
   id: number;
@@ -28,10 +29,6 @@ interface Events {
   running: () => void;
   ended: (why?: string) => void;
 }
-
-/** `C:\proj\src\a.c` for root `C:\proj` and path `src/a.c`. */
-export const absolute = (root: string, path: string) =>
-  `${root.replace(/[\\/]+$/, "")}\\${path.replace(/\//g, "\\")}`;
 
 export class DebugSession {
   private id = 0;

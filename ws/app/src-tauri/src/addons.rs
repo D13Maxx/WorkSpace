@@ -162,9 +162,9 @@ pub fn add_mcp_servers(state: State<'_, AppState>, text: String) -> CmdResult<Ve
     Ok(servers.keys().cloned().collect())
 }
 
-/// Stop the tool servers and start them again from `mcp.json`.
+/// Stop the tool servers and start them again from `mcp.json`, in the
+/// background: `mcp_status` says how each is doing.
 #[tauri::command]
-pub async fn restart_mcp(state: State<'_, AppState>) -> CmdResult<Vec<ws_mcp::ServerStatus>> {
-    state.mcp.reconnect().await;
-    Ok(state.mcp.status())
+pub fn restart_mcp(state: State<'_, AppState>) {
+    state.mcp.restart();
 }

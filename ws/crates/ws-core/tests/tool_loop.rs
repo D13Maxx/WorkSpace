@@ -44,7 +44,12 @@ impl ToolHost for FakeTools {
         Some(format!("OUTLINE{}: src/main.rs: fn main", self.place))
     }
     async fn call(&self, name: &str, args: serde_json::Value) -> ToolOutput {
+        let big = args["big"].as_u64();
         self.calls.lock().unwrap().push((name.to_owned(), args));
+        // A long file, for tests of what fits the model.
+        if let Some(n) = big {
+            return ToolOutput::ok(format!("result {n}: {}", "some words ".repeat(60)));
+        }
         ToolOutput::ok(format!("{name} done"))
     }
     fn isolate(&self, id: &str) -> Option<Result<ws_core::Isolated, String>> {
@@ -93,6 +98,11 @@ impl ToolHost for TeamKit {
         self.calls.lock().unwrap().push(name.to_owned());
         ToolOutput::ok("decompiled")
     }
+}
+
+/// The provider's part of a call's id, which Workspace makes unique.
+fn own(id: &str) -> &str {
+    id.rsplit('~').next().unwrap()
 }
 
 struct Harness {
@@ -463,7 +473,7 @@ async fn what_the_lead_and_each_worker_use_is_kept_apart() {
     let lines = h.store.lock().unwrap().chat_usage(conv).unwrap();
     let who: Vec<_> = lines
         .iter()
-        .map(|l| (l.worker.as_str(), l.dispatch.as_str(), l.cost))
+        .map(|l| (l.worker.as_str(), own(&l.dispatch), l.cost))
         .collect();
     // The fake charges for text replies, and says nothing for tool calls.
     assert!(who.contains(&("worker", "d1", Some(0.25))), "{who:?}");
@@ -518,7 +528,7 @@ async fn workers_dispatched_together_can_message_each_other() {
     // What each worker did is streamed as it happens and saved when it ends.
     let live = events
         .iter()
-        .filter(|e| matches!(e, TurnEvent::HelperStep { dispatch, .. } if dispatch == "d2"))
+        .filter(|e| matches!(e, TurnEvent::HelperStep { dispatch, .. } if own(dispatch) == "d2"))
         .count();
     assert_eq!(live, 4, "B's post, its result, A's note and B's report");
     let logs: Vec<(String, Vec<ws_context::HelperEntry>)> = h
@@ -537,7 +547,7 @@ async fn workers_dispatched_together_can_message_each_other() {
         .collect();
     assert_eq!(logs.len(), 2, "one log per worker");
     let (dispatch, b) = &logs[1];
-    assert_eq!(dispatch, "d2");
+    assert_eq!(own(dispatch), "d2");
     use ws_context::HelperEntry as E;
     assert!(matches!(&b[0], E::Call { name, .. } if name == "post_message"));
     assert!(matches!(
@@ -570,14 +580,7 @@ async fn workers_dispatched_together_can_message_each_other() {
         .collect();
     let said: Vec<(W, &str, &str, &str)> = team
         .iter()
-        .map(|(_, p)| {
-            (
-                p.what,
-                p.from.as_str(),
-                p.dispatch.as_str(),
-                p.text.as_str(),
-            )
-        })
+        .map(|(_, p)| (p.what, p.from.as_str(), own(&p.dispatch), p.text.as_str()))
         .collect();
     assert_eq!(
         said,
@@ -1272,7 +1275,7 @@ async fn a_helper_works_in_its_own_copy_and_the_coordinator_is_told_where_its_ch
     assert_eq!(*h.tools.sealed.lock().unwrap(), ["worker: do it"]);
 
     let requests = h.backend.requests();
-    assert!(heard(requests.last().unwrap(), "on branch ws/d1"));
+    assert!(heard(requests.last().unwrap(), "on branch ws/"));
     let isolated = h
         .store
         .lock()
@@ -1284,7 +1287,7 @@ async fn a_helper_works_in_its_own_copy_and_the_coordinator_is_told_where_its_ch
             ws_context::EventKind::HelperLog { entries, .. } => entries,
             _ => Vec::new(),
         })
-        .any(|e| matches!(e, ws_context::HelperEntry::Isolated { ref branch, .. } if branch == "ws/d1"));
+        .any(|e| matches!(e, ws_context::HelperEntry::Isolated { ref branch, .. } if own(branch) == "d1"));
     assert!(isolated, "the log says where it worked");
 }
 
@@ -1983,7 +1986,9 @@ async fn a_team_run_shares_one_copy_and_saves_it_once_at_the_end() {
             _ => None,
         })
         .collect();
-    assert_eq!(branches, ["ws/team-d1", "ws/team-d1"], "one copy for both");
+    assert_eq!(branches.len(), 2);
+    assert_eq!(branches[0], branches[1], "one copy for both");
+    assert_eq!(own(&branches[0]), "d1", "made for the first");
     for w in to_model(&h, "fake-2") {
         assert!(
             w.view
@@ -2041,7 +2046,9 @@ async fn a_team_run_keeps_its_copy_chat_and_memories_while_it_runs_and_forgets_t
         .load_team_run(conv)
         .unwrap()
         .unwrap();
-    assert_eq!(kept.copy, Some(("team-d1".to_owned(), "abc123".to_owned())));
+    let (copy, base) = kept.copy.unwrap();
+    assert!(copy.starts_with("team-") && own(&copy) == "d1", "{copy}");
+    assert_eq!(base, "abc123");
     assert!(kept.notes.iter().any(|n| n.text == "use the new parser"));
     let (copy, memory) = &kept.memories[0];
     assert_eq!(copy, "implementer");
@@ -2193,4 +2200,85 @@ async fn ending_a_cut_off_run_saves_its_copy_and_forgets_the_rest() {
     );
     assert!(h.orch.interrupted_team_runs().is_empty());
     assert_eq!(h.store.lock().unwrap().load_team_run(conv).unwrap(), None);
+}
+
+/// Stop works before the model has said a word, for the chat and for a worker.
+#[tokio::test]
+async fn stop_works_while_the_model_has_not_answered() {
+    let slow = || Scripted::Delayed {
+        delay: std::time::Duration::from_secs(20),
+        then: Box::new(Scripted::Text(vec!["too late".to_owned()])),
+    };
+    let agents = Arc::new(ws_core::Agents::default().with_worker());
+    for replies in [vec![slow()], vec![dispatch("d1", "worker"), slow(), slow()]] {
+        let h = harness_with(replies, Some(agents.clone()));
+        let conv = h.conversation();
+        let cancel = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel(64);
+        let (orch, c) = (h.orch.clone(), cancel.clone());
+        let turn = tokio::spawn(async move { orch.run_turn(conv, tx, c).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        cancel.cancel();
+        let ended = async {
+            while rx.recv().await.is_some() {}
+            turn.await.unwrap().unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), ended)
+            .await
+            .expect("Stop waited for the model");
+    }
+}
+
+/// One long turn reads far more than the model takes: what is sent stays
+/// inside its window, the newest results whole.
+#[tokio::test]
+async fn a_long_turn_stays_inside_the_models_window() {
+    let mut replies: Vec<_> = (0..78)
+        .map(|i| Scripted::calls(&format!("c{i}"), "read_file", &format!(r#"{{"big":{i}}}"#)))
+        .collect();
+    replies.push(Scripted::Text(vec!["read it all".to_owned()]));
+    let h = harness(replies);
+    let conv = h.conversation();
+    run(&h, conv, true).await;
+
+    let text = |r: &ws_context::BackendRequest| -> Vec<String> {
+        let parts = r.view.messages.iter().flat_map(|m| &m.parts);
+        parts
+            .filter_map(|p| match p {
+                Part::ToolResult { content, .. } => content[0].as_text().map(str::to_owned),
+                _ => None,
+            })
+            .collect()
+    };
+    let requests = h.backend.requests();
+    assert_eq!(requests.len(), 79);
+    let mut fresh_starts = 0;
+    for (i, r) in requests.iter().enumerate() {
+        let results = text(r);
+        // The window is 8192 tokens: about 3 bytes each at the densest.
+        let sent: usize = results.iter().map(String::len).sum();
+        assert!(
+            sent < 8192 * 3,
+            "request {i} carries {sent} bytes of results"
+        );
+        if let Some(newest) = results.last() {
+            assert!(
+                newest.starts_with(&format!("result {}:", i - 1)),
+                "{newest:.20}"
+            );
+        }
+        // Each request repeats the one before it, which the provider has
+        // cached, except now and then when old results are cut.
+        if i > 0 && !results.starts_with(&text(&requests[i - 1])) {
+            fresh_starts += 1;
+        }
+    }
+    assert!(
+        (1..=10).contains(&fresh_starts),
+        "{fresh_starts} cache losses"
+    );
+    // The chat itself keeps everything.
+    let kept = h.store.lock().unwrap().load_active_path(conv).unwrap();
+    let whole = |m: &ws_context::Message| matches!(&m.parts[0], Part::ToolResult { content, .. } if content[0].as_text().unwrap().len() > 600);
+    assert_eq!(kept.iter().filter(|m| whole(m)).count(), 78);
 }
