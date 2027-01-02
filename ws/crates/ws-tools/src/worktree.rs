@@ -56,7 +56,11 @@ pub fn create(root: &str, id: &str) -> Result<Option<Worktree>, String> {
         &at.repo,
         &["worktree", "add", "-q", "-b", &at.branch, &at.top, &base],
     )?;
-    Ok(Some(at.into_worktree(base)))
+    let wt = at.into_worktree(base);
+    // Git keeps no empty folders, so an open folder with nothing in it yet, or
+    // only ignored files, is not in the copy.
+    std::fs::create_dir_all(&wt.folder).map_err(|e| e.to_string())?;
+    Ok(Some(wt))
 }
 
 /// The worktree [`create`] made for helper `id`, from `base`, if it is still
@@ -398,7 +402,10 @@ fn bring_ignored(top: &str, branch: &str) -> Result<Vec<String>, String> {
 /// changed then, and the worktree is kept.
 pub fn merge(root: &str, base: &str, branch: &str) -> Result<String, String> {
     let top = git(root, &["rev-parse", "--show-toplevel"])?;
-    let patch = run(&top, &["diff", "--binary", base, branch], None, &[])?;
+    // As bytes: older text files are not UTF-8.
+    let hookless = ["-c", "core.hooksPath=/dev/null"];
+    let args = [&hookless[..], &["diff", "--binary", base, branch]].concat();
+    let patch = crate::git::run_raw(&top, &args, None, &[])?;
     let ignored = match folder_of(&top, branch)? {
         Some(folder) => !ignored_work(&folder)?.is_empty(),
         None => false,
@@ -407,14 +414,7 @@ pub fn merge(root: &str, base: &str, branch: &str) -> Result<String, String> {
         "Merged into your files. Git ignores them, so they do not show as changes.".to_owned()
     } else if patch.is_empty() {
         "There was nothing to merge.".to_owned()
-    } else if run(
-        &top,
-        &["apply", "--whitespace=nowarn"],
-        Some(patch.as_bytes()),
-        &[],
-    )
-    .is_ok()
-    {
+    } else if run(&top, &["apply", "--whitespace=nowarn"], Some(&patch), &[]).is_ok() {
         "Merged into your files. Review and commit them when ready.".to_owned()
     } else {
         // A three-way merge works from git's copy of each file, and refuses
@@ -431,7 +431,7 @@ pub fn merge(root: &str, base: &str, branch: &str) -> Result<String, String> {
         let applied = run(
             &top,
             &["apply", "--3way", "--whitespace=nowarn"],
-            Some(patch.as_bytes()),
+            Some(&patch),
             &[],
         );
         // With conflicts it has merged, though git calls that a failure.
@@ -675,6 +675,42 @@ mod tests {
         assert_eq!(read(root, "docs/plan.md"), "theirs\n");
         assert!(!dir.path().join("target").exists());
         assert!(!Path::new(&wt.top).exists());
+    }
+
+    /// Text from before UTF-8 took over, and a helper in an empty folder.
+    #[test]
+    fn older_text_merges_byte_for_byte() {
+        let Some(dir) = repo() else { return };
+        let root = dir.path().to_str().unwrap();
+        std::fs::write(dir.path().join("old.txt"), b"caf\xe9\ntwo\n").unwrap();
+        git(root, &["add", "."]).unwrap();
+        git(root, &["commit", "-q", "-m", "old"]).unwrap();
+        let wt = create(root, "l1").unwrap().unwrap();
+        std::fs::write(
+            Path::new(&wt.folder).join("old.txt"),
+            b"caf\xe9\ntwo\nna\xefve\n",
+        )
+        .unwrap();
+        assert!(seal(&wt, "worker").unwrap());
+        merge(root, &wt.base, &wt.branch).unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("old.txt")).unwrap(),
+            b"caf\xe9\ntwo\nna\xefve\n"
+        );
+    }
+
+    /// Git keeps no empty folders, so the copy has none either.
+    #[test]
+    fn a_helper_can_work_in_a_folder_that_is_still_empty() {
+        let Some(dir) = repo() else { return };
+        let sub = dir.path().join("apps/new");
+        std::fs::create_dir_all(&sub).unwrap();
+        let root = sub.to_str().unwrap();
+        let wt = create(root, "e1").unwrap().unwrap();
+        std::fs::write(Path::new(&wt.folder).join("main.txt"), "made\n").unwrap();
+        assert!(seal(&wt, "worker").unwrap());
+        merge(root, &wt.base, &wt.branch).unwrap();
+        assert_eq!(read(root, "main.txt"), "made\n");
     }
 
     #[test]

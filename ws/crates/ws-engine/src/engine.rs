@@ -276,7 +276,7 @@ impl Worker {
             }
 
             EngineCmd::RenderAndTokenize {
-                messages,
+                mut messages,
                 tools,
                 think,
                 add_generation_prompt,
@@ -284,6 +284,9 @@ impl Worker {
             } => {
                 let result = self.guard().and_then(|()| {
                     let model = self.model.as_ref().ok_or(EngineError::NotLoaded)?;
+                    for m in &mut messages {
+                        m.make_text(&|t| model.tokenizer().as_text(t));
+                    }
                     let rendered =
                         model
                             .template()

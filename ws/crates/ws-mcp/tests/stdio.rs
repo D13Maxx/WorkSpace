@@ -234,3 +234,31 @@ async fn an_edit_inside_a_script_comes_back_as_a_change() {
         "a plain editing call names its file for the usual snapshot"
     );
 }
+
+/// Stop ends a script halfway: what it had changed by then can be undone.
+#[tokio::test]
+async fn a_stopped_script_hands_over_the_changes_it_made() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().to_string_lossy().replace('\\', "/");
+    std::fs::write(root.path().join("a.rs"), "old").unwrap();
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_server.py").replace('\\', "/");
+    let cfg = McpConfig::parse(&format!(
+        r#"{{"mcpServers": {{"fake": {{"command": "python",
+            "args": ["{script}", "--project", "{project}"]}}}}}}"#
+    ))
+    .unwrap();
+    let mode = ws_mcp::CodeMode::new(McpTools::connect(&cfg).await.0);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let edit = "async () => { await call('fake', 'replace_symbol_body', \
+         {relative_path: 'a.rs', body: 'new'}); await new Promise(() => {}); }";
+    let (out, ()) = tokio::join!(mode.call_until("mcp_execute", code(edit), &stop), async {
+        while std::fs::read(root.path().join("a.rs")).unwrap() != b"new" {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        stop.cancel();
+    });
+    assert!(out.is_error && out.text.contains("cancelled"), "{out:?}");
+    assert_eq!(out.changes.len(), 1);
+    assert_eq!(out.changes[0].before.as_deref(), Some(&b"old"[..]));
+    assert_eq!(out.changes[0].after.as_deref(), Some(&b"new"[..]));
+}

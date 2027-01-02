@@ -330,7 +330,8 @@ git's own files (`.git`).
 
 ## Git and GitHub
 
-**Changes** (in the icon strip) shows what changed since the last commit:
+**Changes** (in the icon strip) shows what changed since the last commit (in a
+folder inside a bigger git project, what changed in that folder):
 stage with **+**, unstage with **−**, write a message and **Commit**. At its
 top is the branch bar:
 

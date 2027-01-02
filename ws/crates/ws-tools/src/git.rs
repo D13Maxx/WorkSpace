@@ -38,6 +38,16 @@ pub(crate) fn run(
     input: Option<&[u8]>,
     env: &[(&str, &str)],
 ) -> Result<String, String> {
+    run_raw(root, args, input, env).map(|out| String::from_utf8_lossy(&out).into_owned())
+}
+
+/// [`run`], with its output as it is: a file's text need not be UTF-8.
+pub(crate) fn run_raw(
+    root: &str,
+    args: &[&str],
+    input: Option<&[u8]>,
+    env: &[(&str, &str)],
+) -> Result<Vec<u8>, String> {
     let program = crate::find(&["git"]).ok_or("git is not installed or not on PATH")?;
     let mut cmd = Command::new(program);
     // Files an agent wrote can make a plain folder look like a repository, whose
@@ -61,7 +71,7 @@ pub(crate) fn run(
     }
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(out.stdout)
     } else {
         Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
     }
@@ -81,15 +91,30 @@ pub(crate) fn run_without_hooks(
     run(root, &args, input, env)
 }
 
-/// Files that differ from the last commit, with untracked ones, by path.
+/// Where `root` is in its repository, as "sub/dir/", or "" at the top.
+fn prefix(root: &str) -> Result<String, String> {
+    let out = git(root, &["rev-parse", "--show-prefix"])?;
+    Ok(out.trim_end_matches(['\n', '\r']).to_owned())
+}
+
+/// Files in `root` that differ from the last commit, with untracked ones, by
+/// path.
 ///
 /// # Errors
 /// Fails if `root` is not in a git repository or git cannot run.
 pub fn status(root: &str) -> Result<Vec<Change>, String> {
+    let prefix = prefix(root)?;
     // -z: NUL-separated and unquoted, so odd file names survive.
     let out = run_without_hooks(
         root,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            ".",
+        ],
         None,
         &[],
     )?;
@@ -110,7 +135,12 @@ pub fn status(root: &str) -> Result<Vec<Change>, String> {
             (x, _) => x,
         };
         changes.push(Change {
-            path: entry.get(3..).unwrap_or_default().to_owned(),
+            // Git gives it from the repository's top.
+            path: entry
+                .get(3..)
+                .map(|p| p.strip_prefix(prefix.as_str()).unwrap_or(p))
+                .unwrap_or_default()
+                .to_owned(),
             status,
             staged: !matches!(x, ' ' | '?'),
             unstaged: y != ' ',
@@ -173,9 +203,12 @@ fn lines(text: &str) -> (Vec<&str>, Vec<&str>) {
     (kept, bare)
 }
 
-/// The staged copy of `path`, or None when git has none (untracked).
+/// The staged copy of `path`, or None when git has none (untracked), or it is
+/// not UTF-8, as the editor's text always is.
 fn staged_text(root: &str, path: &str) -> Option<String> {
-    git(root, &["show", &format!(":{path}")]).ok()
+    // "./": from `root`, not from the repository's top.
+    let out = run_raw(root, &["show", &format!(":./{path}")], None, &[]).ok()?;
+    String::from_utf8(out).ok()
 }
 
 /// The changes from `base` to `text`, as (base range, text range) per change.
@@ -227,7 +260,7 @@ pub fn hunks(root: &str, path: &str, text: &str) -> Result<Vec<Hunk>, String> {
 /// The change is not there any more, or git refuses.
 pub fn stage_hunk(root: &str, path: &str, text: &str, index: usize) -> Result<(), String> {
     crate::files::resolve_for_write(root, path)?;
-    let base = staged_text(root, path).ok_or("the file is not tracked; stage the whole file")?;
+    let base = staged_text(root, path).ok_or("only the whole file can be staged")?;
     let (old, new) = changes(&base, text)
         .into_iter()
         .nth(index)
@@ -264,7 +297,8 @@ pub fn stage_hunk(root: &str, path: &str, text: &str, index: usize) -> Result<()
         &[
             "update-index",
             "--cacheinfo",
-            &format!("{mode},{},{path}", sha.trim()),
+            // This one takes the path from the repository's top.
+            &format!("{mode},{},{}{path}", sha.trim(), prefix(root)?),
         ],
     )
     .map(drop)
@@ -297,6 +331,22 @@ pub fn unstage(root: &str, path: &str) -> Result<(), String> {
 pub fn commit(root: &str, message: &str) -> Result<String, String> {
     if message.trim().is_empty() {
         return Err("write a commit message first".to_owned());
+    }
+    // `status` shows the open folder only, but git commits all that is staged.
+    let prefix = prefix(root)?;
+    let staged = git(
+        root,
+        &["diff", "--cached", "--name-only", "--no-renames", "-z"],
+    )?;
+    let outside: Vec<&str> = staged
+        .split('\0')
+        .filter(|p| !p.is_empty() && !p.starts_with(&prefix))
+        .collect();
+    if !outside.is_empty() {
+        return Err(format!(
+            "Files outside this folder are staged too: {}. Open the project's top folder to commit them, or unstage them there.",
+            outside.join(", ")
+        ));
     }
     git(root, &["commit", "-q", "-m", message])?;
     Ok(git(root, &["rev-parse", "--short", "HEAD"])?
@@ -573,6 +623,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+    use std::path::Path;
 
     /// A repo with `a.txt` and `gone.txt` committed; None when git is missing.
     fn repo() -> Option<tempfile::TempDir> {
@@ -842,6 +893,61 @@ mod tests {
 
     /// Workspace asks for the status by itself, often: that must not run a
     /// hook an agent may have written among the project's files.
+    /// The open folder is often one part of a bigger project.
+    #[test]
+    fn a_folder_inside_a_repository_works_as_its_own() {
+        let Some(dir) = repo() else { return };
+        let top = dir.path();
+        let sub = top.join("web app");
+        std::fs::create_dir(&sub).unwrap();
+        // The same name at the top, to tell the two apart.
+        std::fs::write(top.join("same.txt"), "top\n").unwrap();
+        std::fs::write(sub.join("same.txt"), "one\ntwo\n").unwrap();
+        let root = top.to_str().unwrap();
+        git(root, &["add", "."]).unwrap();
+        git(root, &["commit", "-q", "-m", "sub"]).unwrap();
+        let sub = sub.to_str().unwrap();
+
+        std::fs::write(top.join("same.txt"), "top changed\n").unwrap();
+        let text = "ONE\ntwo\nthree\n";
+        std::fs::write(Path::new(sub).join("same.txt"), text).unwrap();
+        std::fs::write(Path::new(sub).join("new.txt"), "n\n").unwrap();
+        let paths = |root: &str| -> Vec<String> {
+            let all = status(root).unwrap();
+            all.into_iter().map(|c| c.path).collect()
+        };
+        assert_eq!(paths(sub), ["new.txt", "same.txt"]);
+        assert!(diff(sub, "same.txt").unwrap().contains("+ONE"));
+
+        assert_eq!(hunks(sub, "same.txt", text).unwrap().len(), 2);
+        stage_hunk(sub, "same.txt", text, 0).unwrap();
+        let staged = git(root, &["diff", "--cached"]).unwrap();
+        assert!(
+            staged.contains("+ONE") && !staged.contains("+three") && !staged.contains("+top"),
+            "{staged}"
+        );
+        stage(sub, "same.txt").unwrap();
+        unstage(sub, "same.txt").unwrap();
+        stage(sub, "new.txt").unwrap();
+
+        // What the panel does not show is not committed unseen.
+        stage(root, "same.txt").unwrap();
+        let refused = commit(sub, "mine").unwrap_err();
+        assert!(refused.contains("same.txt"), "{refused}");
+        unstage(root, "same.txt").unwrap();
+        commit(sub, "mine").unwrap();
+        assert_eq!(paths(sub), ["same.txt"]);
+    }
+
+    #[test]
+    fn a_change_in_text_that_is_not_utf8_is_not_staged_in_part() {
+        let Some(dir) = repo() else { return };
+        let root = dir.path().to_str().unwrap();
+        std::fs::write(dir.path().join("old.txt"), b"caf\xe9\n").unwrap();
+        git(root, &["add", "."]).unwrap();
+        assert!(stage_hunk(root, "old.txt", "caf\u{e9}\nmore\n", 0).is_err());
+    }
+
     #[test]
     fn looking_at_changes_runs_no_hook() {
         if crate::find(&["git"]).is_none() {

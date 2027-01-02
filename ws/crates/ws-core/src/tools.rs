@@ -48,6 +48,9 @@ impl ToolOutput {
     }
 }
 
+/// What a call ended by the user answers.
+pub const STOPPED: &str = "cancelled by the user while running";
+
 #[async_trait::async_trait]
 pub trait ToolHost: Send + Sync + std::fmt::Debug {
     /// Every tool on offer, with names unique across servers.
@@ -70,6 +73,20 @@ pub trait ToolHost: Send + Sync + std::fmt::Debug {
     }
 
     async fn call(&self, name: &str, args: serde_json::Value) -> ToolOutput;
+
+    /// The same, ended when `stop` is cancelled. A host whose one call can edit
+    /// several files says in the answer what it had changed by then.
+    async fn call_until(
+        &self,
+        name: &str,
+        args: serde_json::Value,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> ToolOutput {
+        tokio::select! {
+            out = self.call(name, args) => out,
+            () = stop.cancelled() => ToolOutput::error(STOPPED),
+        }
+    }
 
     /// Whether the tool writes files, even where it runs without asking (in a
     /// team's copy). Roles that only read never get it.
@@ -212,6 +229,18 @@ impl ToolHost for ToolSet {
         match self.owner(name) {
             Some(h) => h.call(name, args).await,
             None => ToolOutput::error(format!("there is no tool called {name}")),
+        }
+    }
+
+    async fn call_until(
+        &self,
+        name: &str,
+        args: serde_json::Value,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> ToolOutput {
+        match self.owner(name) {
+            Some(h) => h.call_until(name, args, stop).await,
+            None => self.call(name, args).await,
         }
     }
 }
