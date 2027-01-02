@@ -490,7 +490,7 @@ function ModelPick({
       >
         <option value="">{none}</option>
         {!known && value && <option value={modelKey(value)}>{modelKey(value)} (not available now)</option>}
-        <ModelGroups models={models} />
+        <ModelGroups models={models.filter((m) => m.team || (value && modelKey(m) === modelKey(value)))} />
       </select>
     </div>
   );
@@ -519,7 +519,7 @@ function FallbackList({
     const known = models.find((o) => modelKey(o) === modelKey(m));
     return known ? `${m.backend} / ${known.display_name}` : `${modelKey(m)} (not available now)`;
   };
-  const addable = models.filter((m) => !list.some((l) => modelKey(l) === modelKey(m)));
+  const addable = models.filter((m) => m.team && !list.some((l) => modelKey(l) === modelKey(m)));
   return (
     <div className="team-field">
       <span>Fallbacks</span>

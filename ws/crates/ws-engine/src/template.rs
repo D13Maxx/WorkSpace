@@ -11,10 +11,13 @@
 //! model that no longer believes it is in a conversation. That is why M1
 //! refuses to guess a template when the file has none.
 
+use crate::calls::CallStyle;
 use crate::error::{EngineError, Result};
 use candle_core::quantized::gguf_file;
+use minijinja::value::{Kwargs, from_args};
 use minijinja::{Environment, Error as JinjaError, ErrorKind, Value, context};
 use serde::{Deserialize, Serialize};
+use ws_context::ToolSpec;
 
 /// Instruction budget for one render. Chat templates are loops over a handful
 /// of messages; anything approaching this is looping without terminating.
@@ -34,6 +37,42 @@ const TEMPLATE_NAME: &str = "chat";
 pub struct TemplateMessage {
     pub role: String,
     pub content: String,
+    /// Left out when there are none: templates ask whether it is there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<TemplateCall>,
+}
+
+/// A call the assistant made, in the shape templates agree on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateCall {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: CalledFunction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalledFunction {
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+impl TemplateCall {
+    /// Arguments that are not a JSON object are left out: a template writes
+    /// them into the prompt as one.
+    #[must_use]
+    pub fn new(name: impl Into<String>, args_json: &str) -> Self {
+        let arguments = serde_json::from_str(args_json)
+            .ok()
+            .filter(serde_json::Value::is_object)
+            .unwrap_or_else(|| serde_json::json!({}));
+        Self {
+            kind: "function".to_owned(),
+            function: CalledFunction {
+                name: name.into(),
+                arguments,
+            },
+        }
+    }
 }
 
 impl TemplateMessage {
@@ -42,6 +81,7 @@ impl TemplateMessage {
         Self {
             role: role.into(),
             content: content.into(),
+            tool_calls: Vec::new(),
         }
     }
 }
@@ -101,7 +141,9 @@ impl ChatTemplate {
     /// Render a conversation into the exact text the model expects.
     ///
     /// `add_generation_prompt` writes the opening of the assistant's turn, so
-    /// the model continues rather than starting a new user message.
+    /// the model continues rather than starting a new user message. `tools` are
+    /// listed the way the template does it. `think` is for models that can think
+    /// before they answer, or be asked not to.
     ///
     /// # Errors
     /// Fails if the template does not parse, calls `raise_exception`, or runs
@@ -109,8 +151,17 @@ impl ChatTemplate {
     pub fn render(
         &self,
         messages: &[TemplateMessage],
+        tools: &[ToolSpec],
+        think: bool,
         add_generation_prompt: bool,
     ) -> Result<String> {
+        // Left undefined when there are none, as some templates only look
+        // whether it is there.
+        let tools = match tools {
+            [] => Value::UNDEFINED,
+            tools => tools.iter().map(describe_tool).collect(),
+        };
+
         let mut env = sandboxed_environment();
         env.add_template(TEMPLATE_NAME, &self.source)
             .map_err(|e| EngineError::TemplateRender(describe(&e)))?;
@@ -120,11 +171,165 @@ impl ChatTemplate {
 
         tmpl.render(context! {
             messages => messages,
+            tools => tools,
+            enable_thinking => think,
             add_generation_prompt => add_generation_prompt,
             bos_token => self.bos_token.as_str(),
             eos_token => self.eos_token.as_str(),
         })
         .map_err(|e| EngineError::TemplateRender(describe(&e)))
+    }
+}
+
+/// How the template has the model write calls. `None` if it does not show tools
+/// and their results, or has calls written in a way [`crate::calls`] cannot
+/// read.
+///
+/// Found by trying: a template is a program, and only running it tells.
+#[must_use]
+pub fn call_style(template: &ChatTemplate) -> Option<CallStyle> {
+    let tool = ToolSpec {
+        name: "ws_probe".to_owned(),
+        description: "probe".to_owned(),
+        input_schema: serde_json::json!({"type": "object", "properties": {}}),
+    };
+    let mut called = TemplateMessage::new("assistant", "");
+    called.tool_calls = vec![TemplateCall::new("ws_probe", r#"{"ws_arg": 1}"#)];
+    let messages = [
+        TemplateMessage::new("user", "Hello"),
+        called,
+        TemplateMessage::new("tool", "ws_result"),
+    ];
+    let text = template.render(&messages, &[tool], false, true).ok()?;
+    let (before, after) = text.split_once("\"ws_arg\"")?;
+    // Listed first, then called; then its result is shown.
+    let (listed, called) = before.rsplit_once("\"ws_probe\"")?;
+    if !listed.contains("ws_probe") || !after.contains("ws_result") {
+        return None;
+    }
+    let opening: String = listed.chars().filter(|c| !c.is_whitespace()).collect();
+    let between: String = called.chars().filter(|c| !c.is_whitespace()).collect();
+    if !opening.ends_with("{\"name\":") {
+        return None;
+    }
+    if opening.ends_with("<tool_call>{\"name\":") {
+        return Some(CallStyle::Tagged);
+    }
+    (between == ",\"parameters\":{").then_some(CallStyle::Bare)
+}
+
+/// A tool as templates expect it, its parts in the order models were shown.
+fn describe_tool(tool: &ToolSpec) -> Value {
+    #[derive(Serialize)]
+    struct Function<'a> {
+        name: &'a str,
+        description: &'a str,
+        parameters: &'a serde_json::Value,
+    }
+    #[derive(Serialize)]
+    struct Tool<'a> {
+        #[serde(rename = "type")]
+        kind: &'a str,
+        function: Function<'a>,
+    }
+    Value::from_serialize(Tool {
+        kind: "function",
+        function: Function {
+            name: &tool.name,
+            description: &tool.description,
+            parameters: &tool.input_schema,
+        },
+    })
+}
+
+/// JSON as Python writes it, which is what models were trained on: a space
+/// after each `:` and `,`, and no HTML escapes.
+fn python_json(value: &Value, options: Kwargs) -> std::result::Result<String, JinjaError> {
+    let indent: Option<usize> = options.get("indent")?;
+    let mut out = Vec::new();
+    let written = match indent {
+        Some(n) => {
+            let indent = " ".repeat(n.min(16));
+            let pretty = serde_json::ser::PrettyFormatter::with_indent(indent.as_bytes());
+            value.serialize(&mut serde_json::Serializer::with_formatter(
+                &mut out, pretty,
+            ))
+        }
+        None => value.serialize(&mut serde_json::Serializer::with_formatter(
+            &mut out, Spaced,
+        )),
+    };
+    let failed = |e: String| JinjaError::new(ErrorKind::BadSerialization, e);
+    written.map_err(|e| failed(e.to_string()))?;
+    String::from_utf8(out).map_err(|e| failed(e.to_string()))
+}
+
+struct Spaced;
+
+impl serde_json::ser::Formatter for Spaced {
+    fn begin_array_value<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> std::io::Result<()> {
+        writer.write_all(if first { b"" } else { b", " })
+    }
+
+    fn begin_object_key<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> std::io::Result<()> {
+        writer.write_all(if first { b"" } else { b", " })
+    }
+
+    fn begin_object_value<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+    ) -> std::io::Result<()> {
+        writer.write_all(b": ")
+    }
+}
+
+/// The methods of Python's strings that chat templates call.
+fn python_method(
+    text: &str,
+    method: &str,
+    args: &[Value],
+) -> std::result::Result<Value, JinjaError> {
+    let trimmed = |start: bool, end: bool| -> std::result::Result<Value, JinjaError> {
+        let (set,): (Option<&str>,) = from_args(args)?;
+        let drop = |c: char| set.map_or(c.is_whitespace(), |s| s.contains(c));
+        let text = if start {
+            text.trim_start_matches(drop)
+        } else {
+            text
+        };
+        Ok(Value::from(if end {
+            text.trim_end_matches(drop)
+        } else {
+            text
+        }))
+    };
+    match method {
+        "strip" => trimmed(true, true),
+        "lstrip" => trimmed(true, false),
+        "rstrip" => trimmed(false, true),
+        "startswith" => from_args(args).map(|(s,): (&str,)| Value::from(text.starts_with(s))),
+        "endswith" => from_args(args).map(|(s,): (&str,)| Value::from(text.ends_with(s))),
+        "upper" => Ok(Value::from(text.to_uppercase())),
+        "lower" => Ok(Value::from(text.to_lowercase())),
+        "replace" => {
+            from_args(args).map(|(from, to): (&str, &str)| Value::from(text.replace(from, to)))
+        }
+        "split" => {
+            let (by,): (Option<&str>,) = from_args(args)?;
+            Ok(match by {
+                Some(by) => text.split(by).collect(),
+                None => text.split_whitespace().collect(),
+            })
+        }
+        _ => Err(JinjaError::from(ErrorKind::UnknownMethod)),
     }
 }
 
@@ -137,6 +342,13 @@ fn sandboxed_environment() -> Environment<'static> {
     let mut env = Environment::new();
     env.set_fuel(Some(RENDER_FUEL));
     env.set_recursion_limit(RECURSION_LIMIT);
+
+    env.add_filter("tojson", python_json);
+    env.set_unknown_method_callback(|state, value, method, args| match value.as_str() {
+        Some(text) => python_method(text, method, args),
+        None if method == "items" => state.apply_filter("items", std::slice::from_ref(value)),
+        None => Err(JinjaError::from(ErrorKind::UnknownMethod)),
+    });
 
     // Templates call this to reject inputs they cannot represent -- an
     // alternating-turns template given two user messages in a row, say. It has
@@ -308,7 +520,9 @@ mod tests {
 
     #[test]
     fn a_conversation_renders_with_its_turn_markers() {
-        let out = template().render(&conversation(), true).unwrap();
+        let out = template()
+            .render(&conversation(), &[], false, true)
+            .unwrap();
         assert!(out.starts_with("<|begin_of_text|>"), "got {out:?}");
         assert!(out.contains("<|start_header_id|>system<|end_header_id|>"));
         assert!(out.contains("Be brief."));
@@ -322,8 +536,12 @@ mod tests {
 
     #[test]
     fn the_generation_prompt_opens_the_assistant_turn() {
-        let with = template().render(&conversation(), true).unwrap();
-        let without = template().render(&conversation(), false).unwrap();
+        let with = template()
+            .render(&conversation(), &[], false, true)
+            .unwrap();
+        let without = template()
+            .render(&conversation(), &[], false, false)
+            .unwrap();
 
         assert!(with.ends_with("<|start_header_id|>assistant<|end_header_id|>\n\n"));
         assert!(!without.ends_with("<|start_header_id|>assistant<|end_header_id|>\n\n"));
@@ -337,7 +555,9 @@ mod tests {
     fn the_bos_token_is_written_exactly_once() {
         // The template emits BOS itself. This is the half of the double-BOS
         // problem that lives here; the other half is in the tokenizer.
-        let out = template().render(&conversation(), true).unwrap();
+        let out = template()
+            .render(&conversation(), &[], false, true)
+            .unwrap();
         assert_eq!(out.matches("<|begin_of_text|>").count(), 1);
     }
 
@@ -348,7 +568,7 @@ mod tests {
             "",
             "",
         );
-        let err = t.render(&conversation(), true).unwrap_err();
+        let err = t.render(&conversation(), &[], false, true).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("Conversation roles must alternate"),
@@ -362,7 +582,7 @@ mod tests {
         // gone for good.
         let t =
             ChatTemplate::from_source("{% for i in range(100000000) %}{{ i }}{% endfor %}", "", "");
-        let err = t.render(&[], false).unwrap_err();
+        let err = t.render(&[], &[], false, false).unwrap_err();
         assert!(matches!(err, EngineError::TemplateRender(_)), "got {err:?}");
     }
 
@@ -375,7 +595,7 @@ mod tests {
         ] {
             let t = ChatTemplate::from_source(source, "", "");
             assert!(
-                t.render(&conversation(), false).is_err(),
+                t.render(&conversation(), &[], false, false).is_err(),
                 "{source} must not resolve"
             );
         }
@@ -384,7 +604,7 @@ mod tests {
     #[test]
     fn a_template_that_does_not_parse_is_an_error_not_a_panic() {
         let t = ChatTemplate::from_source("{% for x in %}{{ x }}", "", "");
-        assert!(t.render(&conversation(), true).is_err());
+        assert!(t.render(&conversation(), &[], false, true).is_err());
     }
 
     #[test]

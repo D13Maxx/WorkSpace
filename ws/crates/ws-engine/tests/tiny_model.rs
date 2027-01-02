@@ -257,9 +257,8 @@ impl Fixture {
             .load(
                 self.path.clone(),
                 LoadOptions {
-                    context_cap: 512,
+                    context_cap: Some(512),
                     threads: Some(1),
-                    ..LoadOptions::default()
                 },
             )
             .await
@@ -355,6 +354,8 @@ async fn the_template_renders_and_the_prompt_carries_exactly_one_bos() {
                 TemplateMessage::new("system", "Be brief."),
                 TemplateMessage::new("user", "Hello"),
             ],
+            Vec::new(),
+            false,
             true,
         )
         .await
@@ -369,12 +370,33 @@ async fn the_template_renders_and_the_prompt_carries_exactly_one_bos() {
     );
 }
 
+/// Qwen files name a BOS token, and say not to add it.
+#[test]
+fn no_bos_is_added_where_the_file_says_so() {
+    let f = Fixture::new();
+    let mut file = File::open(&f.path).unwrap();
+    let mut content = gguf_file::Content::read(&mut file).unwrap();
+    let first = |content: &gguf_file::Content| {
+        let tokenizer = ws_engine::EngineTokenizer::load(content, &f.path).unwrap();
+        tokenizer.encode_rendered("hi").unwrap().len()
+    };
+    assert_eq!(first(&content), 3, "asked for, and the text has none");
+    let key = "tokenizer.ggml.add_bos_token".to_owned();
+    content.metadata.insert(key, gguf_file::Value::Bool(false));
+    assert_eq!(first(&content), 2);
+}
+
 #[tokio::test]
 async fn generation_produces_text_and_one_terminal_event() {
     let f = Fixture::new();
     let engine = f.engine().await;
     let prompt = engine
-        .render_and_tokenize(vec![TemplateMessage::new("user", "Hello")], true)
+        .render_and_tokenize(
+            vec![TemplateMessage::new("user", "Hello")],
+            Vec::new(),
+            false,
+            true,
+        )
         .await
         .unwrap();
 
@@ -416,7 +438,12 @@ async fn max_tokens_stops_generation() {
     let f = Fixture::new();
     let engine = f.engine().await;
     let prompt = engine
-        .render_and_tokenize(vec![TemplateMessage::new("user", "Hi")], true)
+        .render_and_tokenize(
+            vec![TemplateMessage::new("user", "Hi")],
+            Vec::new(),
+            false,
+            true,
+        )
         .await
         .unwrap();
 
@@ -443,7 +470,12 @@ async fn prefill_progress_reaches_the_whole_prompt() {
     let f = Fixture::new();
     let engine = f.engine().await;
     let prompt = engine
-        .render_and_tokenize(vec![TemplateMessage::new("user", "word ".repeat(40))], true)
+        .render_and_tokenize(
+            vec![TemplateMessage::new("user", "word ".repeat(40))],
+            Vec::new(),
+            false,
+            true,
+        )
         .await
         .unwrap();
 
@@ -486,6 +518,8 @@ async fn a_second_turn_reuses_the_cache_instead_of_rereading_the_conversation() 
     let first = engine
         .render_and_tokenize(
             vec![TemplateMessage::new("user", "alpha ".repeat(30))],
+            Vec::new(),
+            false,
             true,
         )
         .await
@@ -534,7 +568,7 @@ async fn a_real_conversation_runs_turn_after_turn() {
     let mut history = vec![TemplateMessage::new("user", "first question")];
     for turn in 0..3 {
         let prompt = engine
-            .render_and_tokenize(history.clone(), true)
+            .render_and_tokenize(history.clone(), Vec::new(), false, true)
             .await
             .unwrap();
         let events = run(&engine, prompt.clone(), 6).await;
@@ -560,10 +594,9 @@ async fn a_real_conversation_runs_turn_after_turn() {
 }
 
 #[tokio::test]
-async fn editing_an_earlier_turn_is_correct_even_when_the_cache_cannot_help() {
+async fn editing_an_earlier_turn_rereads_only_from_the_change() {
     // The other side of the reuse rule. A prompt that diverges from what is
-    // cached must be re-read from the divergence, and on the reference path
-    // that means re-read entirely. Getting this wrong would not be slow, it
+    // cached must be re-read from the divergence. Getting this wrong would not be slow, it
     // would be wrong: the model would attend to a conversation that no longer
     // exists.
     let f = Fixture::new();
@@ -572,6 +605,8 @@ async fn editing_an_earlier_turn_is_correct_even_when_the_cache_cannot_help() {
     let first = engine
         .render_and_tokenize(
             vec![TemplateMessage::new("user", "the first question")],
+            Vec::new(),
+            false,
             true,
         )
         .await
@@ -584,6 +619,8 @@ async fn editing_an_earlier_turn_is_correct_even_when_the_cache_cannot_help() {
                 "user",
                 "a completely different question",
             )],
+            Vec::new(),
+            false,
             true,
         )
         .await
@@ -597,6 +634,7 @@ async fn editing_an_earlier_turn_is_correct_even_when_the_cache_cannot_help() {
         edited.len(),
         "every token of the edited prompt must be accounted for"
     );
+    assert!(reused > 0, "what comes before the change is kept");
     assert!(!text_of(&events).is_empty(), "it still has to answer");
 }
 
@@ -605,7 +643,12 @@ async fn cancelling_stops_generation_and_keeps_the_text_so_far() {
     let f = Fixture::new();
     let engine = f.engine().await;
     let prompt = engine
-        .render_and_tokenize(vec![TemplateMessage::new("user", "Hello")], true)
+        .render_and_tokenize(
+            vec![TemplateMessage::new("user", "Hello")],
+            Vec::new(),
+            false,
+            true,
+        )
         .await
         .unwrap();
 
@@ -654,9 +697,8 @@ async fn unloading_and_reloading_works() {
         .load(
             f.path.clone(),
             LoadOptions {
-                context_cap: 256,
+                context_cap: Some(256),
                 threads: Some(1),
-                ..LoadOptions::default()
             },
         )
         .await
@@ -676,9 +718,8 @@ async fn exact_token_counting_uses_the_models_own_tokenizer() {
         .load(
             f.path.clone(),
             LoadOptions {
-                context_cap: 512,
+                context_cap: Some(512),
                 threads: Some(1),
-                ..LoadOptions::default()
             },
         )
         .await
@@ -711,10 +752,9 @@ async fn a_model_that_is_too_large_for_its_cap_is_refused_before_loading() {
         .load(
             f.path.clone(),
             LoadOptions {
-                // Past what the reference forward pass can address.
-                context_cap: 100_000,
+                // Past what this build allows.
+                context_cap: Some(100_000),
                 threads: Some(1),
-                ..LoadOptions::default()
             },
         )
         .await

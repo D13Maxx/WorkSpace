@@ -28,6 +28,7 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
+use ws_context::ToolSpec;
 use ws_context::backend::BackendEvent;
 
 pub enum EngineCmd {
@@ -50,6 +51,8 @@ pub enum EngineCmd {
     /// counting a different string than the one the model sees.
     RenderAndTokenize {
         messages: Vec<TemplateMessage>,
+        tools: Vec<ToolSpec>,
+        think: bool,
         add_generation_prompt: bool,
         reply: oneshot::Sender<Result<Vec<u32>>>,
     },
@@ -187,11 +190,15 @@ impl EngineHandle {
     pub async fn render_and_tokenize(
         &self,
         messages: Vec<TemplateMessage>,
+        tools: Vec<ToolSpec>,
+        think: bool,
         add_generation_prompt: bool,
     ) -> Result<Vec<u32>> {
         let (reply, rx) = oneshot::channel();
         self.send(EngineCmd::RenderAndTokenize {
             messages,
+            tools,
+            think,
             add_generation_prompt,
             reply,
         })?;
@@ -270,12 +277,17 @@ impl Worker {
 
             EngineCmd::RenderAndTokenize {
                 messages,
+                tools,
+                think,
                 add_generation_prompt,
                 reply,
             } => {
                 let result = self.guard().and_then(|()| {
                     let model = self.model.as_ref().ok_or(EngineError::NotLoaded)?;
-                    let rendered = model.template().render(&messages, add_generation_prompt)?;
+                    let rendered =
+                        model
+                            .template()
+                            .render(&messages, &tools, think, add_generation_prompt)?;
                     model.tokenizer().encode_rendered(&rendered)
                 });
                 let _ = reply.send(result);
@@ -337,7 +349,12 @@ mod tests {
     async fn rendering_without_a_model_is_an_error_not_a_hang() {
         let engine = EngineHandle::start(Some(1)).unwrap();
         let err = engine
-            .render_and_tokenize(vec![TemplateMessage::new("user", "hi")], true)
+            .render_and_tokenize(
+                vec![TemplateMessage::new("user", "hi")],
+                Vec::new(),
+                false,
+                true,
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, EngineError::NotLoaded), "got {err:?}");

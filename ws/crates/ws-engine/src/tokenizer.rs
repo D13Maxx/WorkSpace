@@ -14,10 +14,11 @@
 //! are always encoded with specials disabled, and BOS is added here, once,
 //! only if it is not already there.
 
+use crate::calls::TAGS;
 use crate::error::{EngineError, Result};
 use candle_core::quantized::gguf_file;
 use candle_core::quantized::tokenizer::TokenizerFromGguf;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use tokenizers::Tokenizer;
 
@@ -29,6 +30,8 @@ use tokenizers::Tokenizer;
 /// behalf. These are looked up by string and ignored when absent.
 const END_OF_TURN_TOKENS: &[&str] = &[
     "<|eot_id|>",
+    // Llama 3.1 and later, after a call.
+    "<|eom_id|>",
     "<|end_of_text|>",
     "<|im_end|>",
     "<|end|>",
@@ -45,6 +48,8 @@ pub struct EngineTokenizer {
     inner: Tokenizer,
     bos: Option<u32>,
     stops: BTreeSet<u32>,
+    /// Tokens that mark calls and thinking: text, where the file says special.
+    tags: BTreeMap<u32, &'static str>,
     /// Where the vocabulary came from, for the load report.
     source: TokenizerSource,
 }
@@ -92,7 +97,10 @@ impl EngineTokenizer {
             }
         };
 
-        let bos = meta_token_id(content, "tokenizer.ggml.bos_token_id");
+        // Qwen files name one, and say not to add it.
+        let add_bos = content.metadata.get("tokenizer.ggml.add_bos_token");
+        let bos = meta_token_id(content, "tokenizer.ggml.bos_token_id")
+            .filter(|_| add_bos.is_none_or(|v| v.to_bool().unwrap_or(true)));
         let mut stops = BTreeSet::new();
         if let Some(eos) = meta_token_id(content, "tokenizer.ggml.eos_token_id") {
             stops.insert(eos);
@@ -107,10 +115,16 @@ impl EngineTokenizer {
             }
         }
 
+        let tags = TAGS
+            .iter()
+            .filter_map(|tag| Some((inner.token_to_id(tag)?, *tag)))
+            .collect();
+
         Ok(Self {
             inner,
             bos,
             stops,
+            tags,
             source,
         })
     }
@@ -208,6 +222,11 @@ impl IncrementalDecoder {
     /// # Errors
     /// Fails if the pending ids cannot be decoded at all.
     pub fn push(&mut self, tk: &EngineTokenizer, id: u32) -> Result<Option<String>> {
+        if let Some(tag) = tk.tags.get(&id) {
+            let mut text = self.flush(tk)?.unwrap_or_default();
+            text.push_str(tag);
+            return Ok(Some(text));
+        }
         self.pending.push(id);
         let text = tk.decode(&self.pending, true)?;
 

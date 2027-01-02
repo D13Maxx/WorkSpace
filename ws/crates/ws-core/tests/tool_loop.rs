@@ -37,6 +37,11 @@ impl ToolHost for FakeTools {
             })
             .to_vec()
     }
+    fn core_specs(&self) -> Vec<ToolSpec> {
+        let mut specs = self.specs();
+        specs.retain(|s| s.name == "read_file");
+        specs
+    }
     fn needs_approval(&self, name: &str) -> bool {
         name == "write_file"
     }
@@ -45,10 +50,14 @@ impl ToolHost for FakeTools {
     }
     async fn call(&self, name: &str, args: serde_json::Value) -> ToolOutput {
         let big = args["big"].as_u64();
+        let lines = args["lines"].as_u64();
         self.calls.lock().unwrap().push((name.to_owned(), args));
         // A long file, for tests of what fits the model.
         if let Some(n) = big {
             return ToolOutput::ok(format!("result {n}: {}", "some words ".repeat(60)));
+        }
+        if let Some(n) = lines {
+            return ToolOutput::ok((1..=n).map(|i| format!("line {i}\n")).collect::<String>());
         }
         ToolOutput::ok(format!("{name} done"))
     }
@@ -677,7 +686,7 @@ async fn a_worker_on_a_backend_without_tools_says_so_instead_of_doing_nothing() 
         .flat_map(|m| &m.parts)
         .any(|p| {
             p.as_text()
-                .is_some_and(|t| t.contains("does not support tools"))
+                .is_some_and(|t| t.contains("cannot work in a team"))
         });
     assert!(told, "the coordinator is told why nothing happened");
 }
@@ -2281,4 +2290,58 @@ async fn a_long_turn_stays_inside_the_models_window() {
     let kept = h.store.lock().unwrap().load_active_path(conv).unwrap();
     let whole = |m: &ws_context::Message| matches!(&m.parts[0], Part::ToolResult { content, .. } if content[0].as_text().unwrap().len() > 600);
     assert_eq!(kept.iter().filter(|m| whole(m)).count(), 78);
+}
+
+/// A local model uses tools, but has little room: it gets the file tools only,
+/// and no more of a result than it can take. Coordinate does not apply to it.
+#[tokio::test]
+async fn a_model_that_works_alone_gets_what_fits_it() {
+    let long = r#"{"lines":5000}"#;
+    let h = harness_with(
+        vec![
+            Scripted::calls("c1", "read_file", long),
+            Scripted::calls("c2", "search_files", long),
+            Scripted::Text(vec!["read".to_owned()]),
+        ],
+        Some(Arc::new(ws_core::Agents::default().with_worker())),
+    );
+    h.backend.works_alone();
+    let model = ModelRef::new("fake", "fake-1");
+    assert!(h.orch.tools_enabled(&model) && !h.orch.teams_enabled(&model));
+
+    let conv = h.conversation();
+    h.orch
+        .append_user_message(
+            conv,
+            vec![
+                Part::text(ws_core::skills::envelope("coordinate", "built-in", "Lead.")),
+                Part::text("do it"),
+            ],
+        )
+        .unwrap();
+    run(&h, conv, true).await;
+
+    let requests = h.backend.requests();
+    assert_eq!(requests.len(), 3);
+    for r in &requests {
+        let names: Vec<_> = r.tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["read_file"]);
+    }
+    let result = |r: &ws_context::BackendRequest| match &r.view.messages.last().unwrap().parts[0] {
+        Part::ToolResult { content, .. } => content[0].as_text().unwrap().to_owned(),
+        other => panic!("{other:?}"),
+    };
+    // Of a file the start, and where to go on.
+    let read = result(&requests[1]);
+    let kept = read.lines().filter(|l| l.starts_with("line ")).count();
+    assert!(
+        read.len() < 8192 * 3 / 8 + 200 && kept > 100,
+        "{}",
+        read.len()
+    );
+    assert!(read.contains(&format!("cut after {kept} lines, {} more", 5000 - kept)));
+    // Of anything else the end too.
+    let found = result(&requests[2]);
+    assert!(found.starts_with("line 1\n") && found.contains("line 5000"));
+    assert!(found.len() < 8192 * 3 / 8 + 200, "{}", found.len());
 }

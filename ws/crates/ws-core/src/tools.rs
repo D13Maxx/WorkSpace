@@ -53,6 +53,11 @@ pub trait ToolHost: Send + Sync + std::fmt::Debug {
     /// Every tool on offer, with names unique across servers.
     fn specs(&self) -> Vec<ToolSpec>;
 
+    /// The ones among them for working on files, for a model with little room.
+    fn core_specs(&self) -> Vec<ToolSpec> {
+        Vec::new()
+    }
+
     /// Whether the user must approve a call before it runs. Anything that can
     /// change files or run commands must answer true.
     fn needs_approval(&self, name: &str) -> bool;
@@ -165,6 +170,10 @@ impl ToolSet {
 impl ToolHost for ToolSet {
     fn specs(&self) -> Vec<ToolSpec> {
         self.0.iter().flat_map(|h| h.specs()).collect()
+    }
+
+    fn core_specs(&self) -> Vec<ToolSpec> {
+        self.0.iter().flat_map(|h| h.core_specs()).collect()
     }
 
     fn needs_approval(&self, name: &str) -> bool {

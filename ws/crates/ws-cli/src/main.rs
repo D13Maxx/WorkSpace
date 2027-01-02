@@ -164,11 +164,11 @@ fn auto_approved(tool: &str, yes: bool, yes_all: bool) -> bool {
 }
 
 /// The coordinator and its workers act only through tools, so a model that
-/// cannot carry them would run and quietly do nothing.
+/// cannot carry them, or has no room for a team, would quietly do nothing.
 fn require_tools(orch: &Orchestrator, target: &ModelRef) -> Result<()> {
-    if !orch.tools_enabled(target) {
+    if !orch.teams_enabled(target) {
         bail!(
-            "{} cannot use tools here (only anthropic and OpenAI-compatible endpoints can), so the coordinator could not dispatch anything; pick another model",
+            "{} cannot lead a team here, so the coordinator could not dispatch anything; pick another model",
             target.backend
         );
     }
@@ -477,7 +477,7 @@ mod tests {
         let err = require_tools(&orch(false).1, &target)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("cannot use tools"), "{err}");
+        assert!(err.contains("cannot lead a team"), "{err}");
         assert!(
             require_tools(&orch(true).1, &ModelRef::new("openai", "m")).is_err(),
             "unregistered backend"

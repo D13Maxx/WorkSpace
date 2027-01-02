@@ -12,12 +12,13 @@ workspace = true
 [dependencies]
 ws-context.workspace = true
 candle-core.workspace = true
-candle-transformers.workspace = true
+candle-nn.workspace = true
 tokenizers.workspace = true
 minijinja.workspace = true
 sysinfo.workspace = true
 rayon.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 async-trait.workspace = true
@@ -29,6 +30,7 @@ sha2.workspace = true
 hex.workspace = true
 
 [dev-dependencies]
+candle-transformers.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
 

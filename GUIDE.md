@@ -21,9 +21,10 @@ server is shown but never replayed -- the protocol has nothing signed to send
 back.
 The agent's tools (reading and writing files, running commands) work with
 Anthropic, OpenAI and Gemini models and through these endpoints, so Build with
-agent can use any of them. Local models, and Gemma on a Gemini key, only chat.
-The picker marks those **(chat only)**, Coordinate is off for them, and a build
-uses another model, or asks you to add one.
+agent can use any of them. Gemma on a Gemini key only chats, as do local models
+whose file shows no tools; the picker marks those **(chat only)**. Other
+[local models](#run-a-local-model) work on files, but alone. Coordinate is off
+for both, and a build uses another model, or asks you to add one.
 
 For OpenRouter, the base URL is `https://openrouter.ai/api/v1`; for Groq,
 `https://api.groq.com/openai/v1`. Each key goes under the id you gave it. A gateway that says what each model supports (as
@@ -186,9 +187,29 @@ and whether it will fit in memory -- so nothing is committed before you can see
 what the file is. **Load model** then makes it available in the model picker
 like any other.
 
-Llama-architecture GGUFs only, and the file must carry its own chat template:
-guessing one produces fluent text from a model that no longer believes it is in
-a conversation, so this build refuses instead.
+Llama, Qwen2, Qwen2.5 and Qwen3 models run (not mixture-of-experts ones), and
+the file must carry its own chat template: guessing one produces fluent text
+from a model that no longer believes it is in a conversation, so this build
+refuses instead.
+
+**It can work on files** if its chat template shows tools, as most Qwen and
+Llama 3.1 (or later) instruct models' do. It gets the tools for reading,
+searching and changing files and for running commands, and asks first like any
+other model. Skills and tool servers are left out, the project outline is
+shorter, and long results are cut, because a local model has little room.
+Of the ones that fit most computers, Qwen models are the better at it. Small
+ones still make mistakes a larger model would not, such as code in the wrong
+place, so give them small, exact tasks and read the diff.
+
+**Context** is how much it can hold at once: your messages, the tools, the files
+it reads and its reply. Left empty, Workspace picks the largest up to 16,384
+tokens that fits in free memory; **Context cap** takes up to 32,768. Under about
+8,000 there is little room for work on files.
+
+It runs on the processor, so the first reply in a chat can take a minute or more
+while it reads the tools and the outline. After that it reads only what is new.
+A copy installed with `install.ps1` is built for your processor; the downloaded
+installers are not, and run local models about five times slower.
 
 The engine also runs on its own, outside the app; see [DEVELOPING.md](DEVELOPING.md#the-local-engine-on-its-own).
 

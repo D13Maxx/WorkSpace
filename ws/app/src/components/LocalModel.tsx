@@ -133,10 +133,10 @@ export function LocalModelSection({ onChanged }: { onChanged: () => void }) {
               <dd>{loaded.threads}</dd>
             </div>
           </dl>
-          {!loaded.truncatable_cache && (
+          {!loaded.tools && (
             <p className="muted">
-              Editing or regenerating an earlier message re-reads the whole prompt in this
-              build. Continuing a conversation forward does not.
+              This model can only chat: its chat template shows no tools, so it cannot work on files. Most Qwen and Llama 3.1 (or later)
+              instruct models can.
             </p>
           )}
           {loaded.ignored_rope_scaling && (
@@ -148,8 +148,7 @@ export function LocalModelSection({ onChanged }: { onChanged: () => void }) {
           )}
           {loaded.context_cap >= loaded.max_context_cap && (
             <p className="muted">
-              {loaded.max_context_cap.toLocaleString()} tokens is the most this build can
-              address.
+              {loaded.max_context_cap.toLocaleString()} tokens is the most a local model gets here.
             </p>
           )}
         </div>
@@ -159,7 +158,7 @@ export function LocalModelSection({ onChanged }: { onChanged: () => void }) {
             <input
               type="text"
               value={path}
-              placeholder={"C:\\models\\smollm2-1.7b-instruct-q4_k_m.gguf"}
+              placeholder={"C:\\models\\qwen3-4b-q4_k_m.gguf"}
               onChange={(e) => setPath(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && path.trim()) void inspect();
@@ -205,9 +204,10 @@ export function LocalModelSection({ onChanged }: { onChanged: () => void }) {
                 <div>
                   <dt>Needs</dt>
                   <dd>
-                    {bytes(inspected.estimated_bytes)} of {bytes(inspected.available_bytes)} free
+                    {bytes(inspected.estimated_bytes)} of {bytes(inspected.available_bytes)} free, with a context of{" "}
+                    {inspected.default_context_cap.toLocaleString()} tokens
                     {!inspected.fits && (
-                      <span className="failure"> — lower the context cap</span>
+                      <span className="failure"> — close other programs, or pick a smaller model</span>
                     )}
                   </dd>
                 </div>
@@ -237,7 +237,7 @@ export function LocalModelSection({ onChanged }: { onChanged: () => void }) {
                   min={512}
                   step={512}
                   value={contextCap}
-                  placeholder="default"
+                  placeholder={String(inspected.default_context_cap)}
                   onChange={(e) =>
                     setContextCap(e.target.value === "" ? "" : Number(e.target.value))
                   }

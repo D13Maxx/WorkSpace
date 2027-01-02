@@ -374,6 +374,23 @@ impl Drop for Running {
     }
 }
 
+/// `text` from the line `args` asks for, if they do.
+fn from_line(text: String, args: &Value) -> String {
+    let asked = args.get("from_line");
+    // Small models write a number as text.
+    let skip = asked.and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()));
+    let skip = skip.unwrap_or(1);
+    let skip = usize::try_from(skip.saturating_sub(1)).unwrap_or(usize::MAX);
+    if skip == 0 {
+        return text;
+    }
+    let rest: String = text.split_inclusive('\n').skip(skip).collect();
+    if rest.is_empty() {
+        return format!("[the file has only {} lines]", text.lines().count());
+    }
+    rest
+}
+
 async fn run_command(
     root: &str,
     command: &str,
@@ -677,7 +694,7 @@ impl ToolHost for Workspace {
             spec(
                 "read_file",
                 "Read a text file of the open project.",
-                json!({"path": path}),
+                json!({"path": path, "from_line": {"type": "integer", "description": "Start at this line, to go on with a long file. The first line is 1."}}),
                 &["path"],
             ),
             spec(
@@ -723,6 +740,10 @@ impl ToolHost for Workspace {
             ));
         }
         specs
+    }
+
+    fn core_specs(&self) -> Vec<ToolSpec> {
+        self.specs()
     }
 
     fn changes_files(&self, name: &str) -> bool {
@@ -852,7 +873,8 @@ impl ToolHost for Workspace {
             "read_file" => match arg(&args, "path") {
                 Ok(p) => self
                     .place(&root, p)
-                    .and_then(|(base, rel)| crate::files::read_text(&base, &rel)),
+                    .and_then(|(base, rel)| crate::files::read_text(&base, &rel))
+                    .map(|text| from_line(text, &args)),
                 Err(e) => return e,
             },
             "write_file" => match (arg(&args, "path"), arg(&args, "content")) {
@@ -916,6 +938,16 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    #[test]
+    fn a_long_file_can_be_read_from_a_line() {
+        let text = || "one\ntwo\r\nthree".to_owned();
+        assert_eq!(from_line(text(), &json!({})), text());
+        assert_eq!(from_line(text(), &json!({"from_line": 1})), text());
+        assert_eq!(from_line(text(), &json!({"from_line": 2})), "two\r\nthree");
+        assert_eq!(from_line(text(), &json!({"from_line": "3"})), "three");
+        assert!(from_line(text(), &json!({"from_line": 9})).contains("only 3 lines"));
+    }
 
     #[test]
     fn search_finds_lines_in_any_case_and_skips_git_dependencies_and_binaries() {

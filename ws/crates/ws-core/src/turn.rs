@@ -151,6 +151,53 @@ fn provider_id(id: &str) -> &str {
     }
 }
 
+/// The largest place to cut `text` at that is no later than `at`.
+fn boundary(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// The entries of a project outline that fit in `room` bytes.
+fn first_entries(outline: &str, room: usize) -> &str {
+    if outline.len() <= room {
+        return outline;
+    }
+    let cut = &outline[..boundary(outline, room)];
+    cut.rfind('\n').map_or(cut, |at| &cut[..at])
+}
+
+/// The lines of `text` that fit in `room` bytes, and what to do about the rest.
+fn first_lines(text: &str, room: usize) -> String {
+    let mut end = boundary(text, room);
+    if let Some(at) = text[..end].rfind('\n') {
+        end = at + 1;
+    }
+    let (kept, left) = (text[..end].lines().count(), text[end..].lines().count());
+    format!(
+        "{}\n[cut after {kept} lines, {left} more follow: call read_file with from_line to go on]",
+        text[..end].trim_end()
+    )
+}
+
+/// The start and the end of `text`, in `room` bytes.
+fn both_ends(text: &str, room: usize) -> String {
+    let start = boundary(text, room / 2);
+    let end = boundary(text, text.len() - room / 2);
+    let left = end - start;
+    format!(
+        "{}\n[… {left} bytes left out …]\n{}",
+        &text[..start],
+        &text[end..]
+    )
+}
+
+/// Told to a model with little room. Small ones otherwise say what they are
+/// about to do, and stop there.
+const SMALL_NOTE: &str = "You work on the user's project with your tools. When something needs doing, do not announce it: call the tool right away. Read a file, and the test that fails, before you change it. Keep calling tools until the work is done and checked, and only then reply, in a few words. For a plain question or a chat, just answer.";
+
 const DROPPED: &str = "[output dropped to fit the context window]";
 
 /// Tell the UI what a helper just did, and keep it for the saved log.
@@ -543,13 +590,13 @@ impl Orchestrator {
     }
 
     /// The first model in `models` a helper can work with: one whose backend
-    /// is here and takes tools. Those it skips are dropped.
+    /// is here and can work in a team. Those it skips are dropped.
     fn next_worker_model(
         &self,
         models: &mut VecDeque<ModelRef>,
     ) -> Option<(ModelRef, Arc<dyn ChatBackend>)> {
         while let Some(m) = models.pop_front() {
-            if self.tools_enabled(&m)
+            if self.teams_enabled(&m)
                 && let Ok(b) = self.backend(&m.backend)
             {
                 return Some((m, b));
@@ -564,6 +611,82 @@ impl Orchestrator {
                 .backends
                 .get(&target.backend)
                 .is_some_and(|b| b.supports_tools(target))
+    }
+
+    /// Whether `target` can lead a team, or work in one.
+    pub fn teams_enabled(&self, target: &ModelRef) -> bool {
+        self.tools_enabled(target)
+            && self
+                .backends
+                .get(&target.backend)
+                .is_some_and(|b| b.supports_teams(target))
+    }
+
+    /// Whether `target` uses tools with little room for them.
+    fn is_small(&self, target: &ModelRef) -> bool {
+        self.tools_enabled(target) && !self.teams_enabled(target)
+    }
+
+    /// The tools `target` is offered in a chat.
+    fn tool_specs(&self, target: &ModelRef, team: bool) -> Vec<ws_context::ToolSpec> {
+        let Some(host) = self.tools.as_ref().filter(|_| self.tools_enabled(target)) else {
+            return Vec::new();
+        };
+        if self.is_small(target) {
+            return host.core_specs();
+        }
+        let mut specs = host.specs();
+        if let Some(kit) = self.team_tools.as_ref().filter(|_| team) {
+            specs.extend(kit.specs());
+        }
+        if let Some(agents) = self.agents.as_ref().filter(|a| !a.is_empty()) {
+            specs.push(if team {
+                crate::agents::team_spec()
+            } else {
+                agents.spec()
+            });
+            if team {
+                specs.push(wait_spec());
+                specs.push(lead_post_spec());
+                specs.push(ask_spec());
+                specs.extend(board_specs());
+            }
+        }
+        specs
+    }
+
+    /// Cut what tools gave to what a small model can take in one go. Of what
+    /// `reads` read, the start: the model can go on from there. Of the rest the
+    /// end too, which is where a build says what went wrong.
+    fn fit_results(&self, conv: ConvId, results: &mut [Part], reads: &[String]) {
+        let Ok(Some(c)) = self.with_store(|s| Ok(s.get_conversation(conv)?)) else {
+            return;
+        };
+        if !self.is_small(&c.current_model) {
+            return;
+        }
+        // An eighth of the window for all of them, at about three characters a
+        // token: the newest results are never dropped to make room.
+        let window = self.profiles.capabilities(&c.current_model).context_window as usize;
+        let room = window * 3 / 8 / results.len().max(1);
+        for part in results {
+            if let Part::ToolResult {
+                call_id, content, ..
+            } = part
+            {
+                for part in content {
+                    if let Part::Text { text } = part
+                        && text.len() > room
+                    {
+                        *text = if reads.contains(call_id) {
+                            first_lines(text, room)
+                        } else {
+                            both_ends(text, room)
+                        };
+                    }
+                }
+            }
+        }
     }
 
     /// Override how often an in-progress reply is checkpointed. Exists so
@@ -830,29 +953,7 @@ impl Orchestrator {
             thinking: self.profiles.thinking(target),
             raw_payloads,
             blobs,
-            tools: match &self.tools {
-                Some(host) if self.tools_enabled(target) => {
-                    let mut specs = host.specs();
-                    if let Some(kit) = self.team_tools.as_ref().filter(|_| team) {
-                        specs.extend(kit.specs());
-                    }
-                    if let Some(agents) = self.agents.as_ref().filter(|a| !a.is_empty()) {
-                        specs.push(if team {
-                            crate::agents::team_spec()
-                        } else {
-                            agents.spec()
-                        });
-                        if team {
-                            specs.push(wait_spec());
-                            specs.push(lead_post_spec());
-                            specs.push(ask_spec());
-                            specs.extend(board_specs());
-                        }
-                    }
-                    specs
-                }
-                _ => Vec::new(),
-            },
+            tools: self.tool_specs(target, team),
         })
     }
 
@@ -867,9 +968,21 @@ impl Orchestrator {
     ) -> Result<(ContextView, RenderedView)> {
         let mut caps = self.profiles.capabilities(target);
         caps.tools = self.tools_enabled(target);
+        let full_window = caps.context_window;
         // Ask the backend how it counts. The local engine counts exactly;
         // API backends fall back to the estimate.
         let counter = self.backend(&target.backend)?.token_counter(target);
+        // The tools go with every request, and take their part of the window.
+        let team = self.team_convs.lock().is_ok_and(|t| t.contains(&conv));
+        let tools = serde_json::to_string(&self.tool_specs(target, team)).unwrap_or_default();
+        caps.context_window = full_window.saturating_sub(counter.count_text(&tools));
+        let context = if self.is_small(target) {
+            // About a sixteenth of the window.
+            let outline = context.map(|c| first_entries(c, full_window as usize / 6));
+            Some(format!("{SMALL_NOTE}\n\n{}", outline.unwrap_or_default()))
+        } else {
+            context.map(str::to_owned)
+        };
         let outgoing = self.with_store(|s| Ok(s.outgoing_model(conv)?))?;
 
         for round in 0..=MAX_SUMMARY_ROUNDS {
@@ -887,9 +1000,9 @@ impl Orchestrator {
                 return Err(CoreError::EmptyConversation);
             }
             // Through the view builder, so the budget counts it.
-            let system = match (system, context) {
+            let system = match (system, &context) {
                 (Some(s), Some(c)) => Some(format!("{s}\n\n{c}")),
-                (s, c) => s.or_else(|| c.map(str::to_owned)),
+                (s, c) => s.or_else(|| c.clone()),
             };
             // The view builder keeps all since the latest user message, which
             // in a long turn is more than the model takes.
@@ -1097,6 +1210,11 @@ impl Orchestrator {
 
     /// Whether the latest user message carries the coordinator's instructions.
     fn coordinated(&self, conv: ConvId) -> bool {
+        let model = self.with_store(|s| Ok(s.get_conversation(conv)?));
+        let model = model.ok().flatten().map(|c| c.current_model);
+        if model.is_some_and(|m| self.is_small(&m)) {
+            return false;
+        }
         self.with_store(|s| Ok(s.load_active_path(conv)?))
             .ok()
             .and_then(|path| {
@@ -1329,7 +1447,10 @@ impl Orchestrator {
             }
             // Every call gets a result, even after a cancel: a tool call with
             // no result is a request the provider rejects on the next turn.
+            let reads = calls.iter().filter(|c| c.name == "read_file");
+            let reads: Vec<String> = reads.map(|c| c.call_id.clone()).collect();
             let mut results = self.run_tools(conv, calls, &events, &cancel, team).await;
+            self.fit_results(conv, &mut results, &reads);
             note_rounds_left(
                 &mut results,
                 left,
@@ -2087,7 +2208,7 @@ impl Orchestrator {
         models.push_front(first.clone());
         let Some((mut target, mut backend)) = self.next_worker_model(&mut models) else {
             return ToolOutput::error(format!(
-                "{} does not support tools, so {agent} cannot work, and no fallback model that does is set; use a model from Anthropic or an OpenAI-compatible endpoint",
+                "{} cannot work in a team, so {agent} cannot start, and no fallback model that can is set; use a model from Anthropic, OpenAI, Gemini or an OpenAI-compatible endpoint",
                 first.backend
             ));
         };
@@ -2113,7 +2234,7 @@ impl Orchestrator {
                 HelperEntry::Switch {
                     from: model_name(&first),
                     to: model_name(&target),
-                    error: "it cannot use tools here".to_owned(),
+                    error: "it cannot work in a team here".to_owned(),
                 },
             )
             .await;
@@ -3111,6 +3232,24 @@ mod tests {
         trim(&mut messages, 1);
         assert_eq!(text_of(&messages[4]), DROPPED);
         assert_eq!(text_of(&messages[5]).len(), 30_000, "never the newest");
+    }
+
+    #[test]
+    fn what_is_cut_to_fit_ends_at_a_line() {
+        let outline = "Outline:\na.rs: fn é\nb.rs: fn b";
+        assert_eq!(first_entries(outline, 100), outline);
+        for room in 21..24 {
+            assert_eq!(first_entries(outline, room), "Outline:\na.rs: fn é");
+        }
+        assert_eq!(
+            first_lines("é1\né2\né3\n", 9),
+            "é1\né2\n[cut after 2 lines, 1 more follow: call read_file with from_line to go on]"
+        );
+        let ends = both_ends(&format!("éé{}éé", "x".repeat(50)), 9);
+        assert!(
+            ends.starts_with("éé\n[… ") && ends.ends_with("éé"),
+            "{ends}"
+        );
     }
 
     #[test]

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 
 const { gone, goneFromTeam } = await import("../src/models.ts");
 
-const option = (backend, model_id, listed = true) => ({ backend, model_id, display_name: model_id, unprofiled: false, listed, tools: true });
+const option = (backend, model_id, listed = true) => ({ backend, model_id, display_name: model_id, unprofiled: false, listed, tools: true, team: true });
 const pick = (model_id, backend = "openrouter") => ({ backend, model_id });
 const models = [option("openrouter", "qwen4"), option("openrouter", "kimi"), option("groq", "llama", false)];
 

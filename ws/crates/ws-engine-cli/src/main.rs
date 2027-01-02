@@ -14,8 +14,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use ws_context::backend::{BackendEvent, StopReason};
 use ws_engine::{
-    EngineHandle, KvDType, LoadOptions, SamplingParams, TemplateMessage, engine::EngineCmd, gguf,
-    memory,
+    EngineHandle, LoadOptions, SamplingParams, TemplateMessage, engine::EngineCmd, gguf, memory,
 };
 
 const USAGE: &str = "\
@@ -41,7 +40,6 @@ OPTIONS:
     --temperature <f>      0 is greedy and deterministic (default 0.8).
     --seed <n>             Sampling seed (default 42).
     --threads <n>          Worker threads (default: physical cores minus one).
-    --kv-f32               F32 KV cache instead of F16. Doubles the memory.
 ";
 
 #[derive(Debug)]
@@ -52,7 +50,6 @@ struct Options {
     temperature: f32,
     seed: u64,
     threads: Option<usize>,
-    kv_dtype: KvDType,
     rest: Vec<String>,
 }
 
@@ -64,7 +61,6 @@ fn parse_options(args: &[String]) -> Result<Options> {
         temperature: 0.8,
         seed: 42,
         threads: None,
-        kv_dtype: KvDType::F16,
         rest: Vec::new(),
     };
 
@@ -101,10 +97,6 @@ fn parse_options(args: &[String]) -> Result<Options> {
             "--threads" => {
                 opts.threads = Some(value("--threads")?.parse()?);
                 i += 2;
-            }
-            "--kv-f32" => {
-                opts.kv_dtype = KvDType::F32;
-                i += 1;
             }
             other if other.starts_with("--") => bail!("unknown option {other}"),
             other => {
@@ -181,10 +173,10 @@ fn inspect(path: &Path) -> Result<()> {
         Err(e) => println!("supported       no -- {e}"),
     }
 
-    if info.rope_scaling.is_some() {
+    if let Some(scaling) = info.ignored_rope_scaling() {
         println!();
         println!(
-            "WARNING: this file needs RoPE frequency scaling that this build does not
+            "WARNING: this file needs RoPE scaling ({scaling}) that this build does not
              apply. It will answer, and short prompts will look fine, but quality
              degrades as the prompt grows. Prefer a model without rope scaling."
         );
@@ -196,8 +188,8 @@ fn inspect(path: &Path) -> Result<()> {
         human_bytes(info.tensor_bytes)
     );
     let available = memory::available_memory();
-    for cap in [1_024u32, 2_048, 4_096, 8_192] {
-        let e = memory::estimate(&info, cap, KvDType::F16);
+    for cap in [2_048u32, 4_096, 8_192, 16_384, 32_768] {
+        let e = memory::estimate(&info, cap);
         println!(
             "  {cap:>5}  total {:>9}  (kv {:>9})  {}",
             human_bytes(e.total_bytes),
@@ -216,14 +208,10 @@ fn inspect(path: &Path) -> Result<()> {
 async fn start(path: &Path, opts: &Options) -> Result<EngineHandle> {
     let engine = EngineHandle::start(opts.threads)?;
 
-    let mut load = LoadOptions {
-        kv_dtype: opts.kv_dtype,
+    let load = LoadOptions {
+        context_cap: opts.context_cap,
         threads: opts.threads,
-        ..LoadOptions::default()
     };
-    if let Some(cap) = opts.context_cap {
-        load.context_cap = cap;
-    }
 
     let started = std::time::Instant::now();
     let info = engine.load(path.to_path_buf(), load).await?;
@@ -243,12 +231,6 @@ async fn start(path: &Path, opts: &Options) -> Result<EngineHandle> {
             "WARNING: this model asks for RoPE scaling ({scaling}) that this build does not              apply; expect quality to fall off as the prompt grows"
         );
     }
-    if !info.truncatable_cache {
-        eprintln!(
-            "note: this build's KV cache is all-or-nothing, so editing or regenerating \
-             an earlier turn re-reads the prompt"
-        );
-    }
     Ok(engine)
 }
 
@@ -260,7 +242,7 @@ async fn tokens(path: &Path, opts: &Options) -> Result<()> {
     }
     let engine = start(path, opts).await?;
     let ids = engine
-        .render_and_tokenize(conversation(opts, &message), true)
+        .render_and_tokenize(conversation(opts, &message), Vec::new(), false, true)
         .await?;
 
     println!("{} tokens", ids.len());
@@ -322,7 +304,9 @@ async fn run_turn(
     messages: Vec<TemplateMessage>,
     opts: &Options,
 ) -> Result<String> {
-    let prompt_tokens = engine.render_and_tokenize(messages, true).await?;
+    let prompt_tokens = engine
+        .render_and_tokenize(messages, Vec::new(), false, true)
+        .await?;
     let prompt_len = prompt_tokens.len();
 
     let params = SamplingParams {
