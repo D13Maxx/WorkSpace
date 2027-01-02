@@ -265,6 +265,9 @@ fn take_utf8(buf: &mut Vec<u8>) -> String {
     text
 }
 
+/// How often to look whether a program has ended, or was stopped.
+const POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
 struct Active {
     id: u64,
     master: Box<dyn MasterPty + Send>,
@@ -377,11 +380,20 @@ impl Runner {
                         if let Ok(mut k) = killer.lock() {
                             *k = Some(child.clone_killer());
                         }
-                        // Stop was pressed while it was starting.
-                        if stopped.load(Ordering::SeqCst) {
-                            let _ = child.kill();
-                        }
-                        code = child.wait().ok().map(|s| s.exit_code());
+                        // shortcut: a Windows program that exits with code 259
+                        // looks alive until stopped; wait on its handle if one does.
+                        code = loop {
+                            match child.try_wait() {
+                                Ok(None) if stopped.load(Ordering::SeqCst) => {
+                                    // `Active::stop` only asks, on Linux, and a
+                                    // program can ignore that. This insists.
+                                    let _ = child.kill();
+                                    break child.wait().ok().map(|s| s.exit_code());
+                                }
+                                Ok(None) => std::thread::sleep(POLL),
+                                ended => break ended.ok().flatten().map(|s| s.exit_code()),
+                            }
+                        };
                         if let Ok(mut k) = killer.lock() {
                             k.take();
                         }
@@ -406,11 +418,19 @@ impl Runner {
                     c.take();
                 }
             }
-            let _ = read.join();
-            let _ = on_event.send(RunEvent::Exit {
-                code,
-                stopped: stopped.load(Ordering::SeqCst),
-            });
+            let stopped = stopped.load(Ordering::SeqCst);
+            // Something the program started may live on and hold the terminal
+            // open: once stopped, that is no reason to seem to be running.
+            for _ in 0..20 {
+                if !stopped || read.is_finished() {
+                    break;
+                }
+                std::thread::sleep(POLL);
+            }
+            if !stopped {
+                let _ = read.join();
+            }
+            let _ = on_event.send(RunEvent::Exit { code, stopped });
         });
         Ok(())
     }
@@ -634,6 +654,26 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         false
+    }
+
+    /// Neither the shell nor the program it runs reacts to being asked to end.
+    #[test]
+    fn a_program_that_ignores_being_asked_to_stop_is_stopped() {
+        // Windows has no such request: a program there is always ended outright.
+        let Some(sh) = find(&["sh"]).filter(|_| cfg!(unix)) else {
+            return;
+        };
+        let (events, out) = collect();
+        let runner = Runner::default();
+        let args = &["-c", "trap '' HUP; echo ready-$((40 + 2)); sleep 60; true"];
+        let plan = Plan {
+            cwd: std::env::temp_dir(),
+            steps: vec![step(sh, args)],
+        };
+        runner.start(plan, events).unwrap();
+        assert!(wait_for(&out, "ready-42"), "{}", out.lock().unwrap());
+        runner.stop();
+        assert!(wait_for(&out, "\"exit\""), "it runs on after Stop");
     }
 
     #[test]
