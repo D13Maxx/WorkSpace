@@ -466,8 +466,6 @@ export default function App() {
   useEffect(() => {
     void loadKeymapRef.current().catch(() => {});
   }, []);
-  const bottomRef = useRef<HTMLDivElement>(null);
-
   // When the models were last asked for.
   const modelsAt = useRef(0);
   const refreshModels = useCallback(() => {
@@ -529,10 +527,6 @@ export default function App() {
     if (active) void refreshThread(active);
     else setThread(null);
   }, [active, refreshThread]);
-
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [thread?.messages.length, here && streaming]);
 
   useEffect(() => {
     if (!inspecting) {
@@ -683,7 +677,7 @@ export default function App() {
     async (text: string, coordinate: boolean) => {
       if (!active) return;
       // The model a chat is used with is the one new work should start with.
-      if (thread) rememberModel(thread.backend, thread.model_id);
+      if (thread?.model_id) rememberModel(thread.backend, thread.model_id);
       await consume(active, (onEvent) => api.sendMessage(active, text, onEvent, coordinate));
     },
     [active, consume, thread],
@@ -728,7 +722,7 @@ export default function App() {
     const id = await api.createConversation(
       "New conversation",
       model?.backend ?? ANTHROPIC,
-      model?.model_id ?? "claude-sonnet-4-5",
+      model?.model_id ?? "", // None yet: it gets one once there is, below.
     );
     await refreshConversations();
     setActive(id);
@@ -739,9 +733,11 @@ export default function App() {
    *  With `coordinate`, the agent leads a team. */
   const startAgent = async (folder: string, file: string | null, title: string, message: string, { claude = false, coordinate = false } = {}) => {
     // Without tools it could only talk about the work, and a local model has no room for it.
-    const able = models.filter((m) => m.team);
-    if (models.length && !able.length) {
-      const yes = await ask("This needs a larger model: yours can only chat here, or work on files alone. Add a key for Anthropic, OpenAI or Gemini, or an endpoint such as OpenRouter.\n\nOpen Settings to add one?");
+    const known = models.length ? models : await api.listModels().catch(() => []);
+    const able = known.filter((m) => m.team);
+    if (!able.length) {
+      const why = known.length ? "a larger model: yours can only chat here, or work on files alone" : "a model, and there is none to use yet";
+      const yes = await ask(`This needs ${why}. Add a key for Anthropic, OpenAI or Gemini, or an endpoint such as OpenRouter.\n\nOpen Settings to add one?`);
       return setShowSettings(yes);
     }
     if (running.current) {
@@ -753,12 +749,12 @@ export default function App() {
     // On screen too: the agent works in the folder that shows, and the next message does as well.
     addFolder(folder);
     if (openFile?.root !== folder) setOpenFile(null);
-    const model = claude ? claudeFirst(able) : preferredModel(able, claudeFirst);
+    const model = (claude ? undefined : preferredModel(able, claudeFirst)) ?? claudeFirst(able);
     try {
       const id = await api.createConversation(
         title,
-        model?.backend ?? ANTHROPIC,
-        model?.model_id ?? "claude-sonnet-4-5",
+        model.backend,
+        model.model_id,
       );
       await refreshConversations();
       setActive(id);
@@ -872,6 +868,14 @@ export default function App() {
     },
     [active, refreshThread],
   );
+
+  // A chat made before there was any model to pick (no key yet, or the lists
+  // still loading) gets one as soon as there is.
+  useEffect(() => {
+    if (busy || !thread || thread.model_id || thread.conversation_id !== active) return;
+    const model = preferredModel(models, claudeFirst);
+    if (model) void onSwitchModel(model.backend, model.model_id).catch((e) => setError(String(e)));
+  }, [busy, thread, active, models, onSwitchModel]);
 
   return (
     <div className="app-shell">
@@ -1158,8 +1162,8 @@ export default function App() {
                 }}
               >
                 <option value={`${thread.backend}/${thread.model_id}`}>
-                  {modelNames.get(thread.model_id) ?? thread.model_id}
-                  {gone(models, thread) ? " (not available now)" : ""}
+                  {thread.model_id ? (modelNames.get(thread.model_id) ?? thread.model_id) : "No model yet"}
+                  {thread.model_id && gone(models, thread) ? " (not available now)" : ""}
                   {chatOnly ? " (chat only)" : ""}
                 </option>
                 <ModelGroups
@@ -1171,6 +1175,7 @@ export default function App() {
             <ChatUsage lines={usageLines} modelNames={modelNames} />
 
             <MessageList
+              key={thread.conversation_id}
               messages={thread.messages}
               modelNames={modelNames}
               helpers={helperLogs}
@@ -1190,7 +1195,6 @@ export default function App() {
               }}
               busy={busy}
             />
-            <div ref={bottomRef} />
 
             {busy && !here && (
               <div className="status-banner resume-banner" role="status">

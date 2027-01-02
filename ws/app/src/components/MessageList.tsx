@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, type HelperLog, type ThreadMessage } from "../api";
 import { HelperPanel } from "./HelperPanel";
 import { ToolStep } from "./ToolStep";
@@ -117,8 +117,26 @@ export function MessageList(props: Props) {
         <Diff text={edit.diff} />
       </div>
     ));
+  // Kept at the newest text as it arrives, until the user scrolls up to read.
+  const box = useRef<HTMLDivElement>(null);
+  const pinned = useRef(true);
+  const replying = props.streaming !== null;
+  useEffect(() => {
+    if (replying) pinned.current = true;
+  }, [replying]);
+  useEffect(() => {
+    const el = box.current;
+    if (el && pinned.current) el.scrollTop = el.scrollHeight;
+  });
   return (
-    <div className="messages">
+    <div
+      className="messages"
+      ref={box}
+      onScroll={(e) => {
+        const el = e.currentTarget;
+        pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 4;
+      }}
+    >
       {props.messages.map((m) => {
         const orphans = m.tool_results.filter((r) => !called.has(r.call_id));
         if (m.role === "tool" && orphans.length === 0) return null;

@@ -494,3 +494,18 @@ fn compaction_never_keeps_a_tool_result_without_its_call() {
         "the test must actually keep some tool rounds"
     );
 }
+
+#[test]
+fn a_reply_stopped_before_its_first_word_is_left_out() {
+    let path = PathBuilder::new()
+        .user("hello")
+        .assistant(&anthropic_model(), "")
+        .user("are you there")
+        .build();
+    let ViewPlan::Ready(built) = plan(&path, &caps(8192), &[], None).unwrap() else {
+        panic!("expected ready");
+    };
+    let sent = &built.rendered.messages;
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1].parts, [Part::text("are you there")]);
+}

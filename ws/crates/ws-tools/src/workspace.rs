@@ -142,7 +142,7 @@ impl Workspace {
             plugin_root: self.plugin_root.clone(),
             isolated: true,
         };
-        let (top, project, branch) = (wt.top.clone(), root.clone(), wt.branch.clone());
+        let (copy, project) = (wt.clone(), root.clone());
         ws_core::Isolated {
             host: Arc::new(host),
             root,
@@ -150,9 +150,9 @@ impl Workspace {
             branch: wt.branch,
             base: wt.base,
             seal: Box::new(move |message| {
-                let changed = crate::worktree::seal(&top, message)?;
+                let changed = crate::worktree::seal(&copy, message)?;
                 if !changed {
-                    crate::worktree::discard(&project, &branch)?;
+                    crate::worktree::discard(&project, &copy.branch)?;
                 }
                 Ok(changed)
             }),
