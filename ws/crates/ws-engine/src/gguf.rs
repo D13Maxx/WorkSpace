@@ -55,8 +55,33 @@ impl std::fmt::Display for RopeScaling {
     }
 }
 
+impl RopeScaling {
+    /// Whether the forward pass applies it: not YaRN or LongRoPE.
+    #[must_use]
+    pub fn is_applied(&self) -> bool {
+        match self {
+            Self::FrequencyFactors => true,
+            Self::Declared { kind, factor } => {
+                kind.eq_ignore_ascii_case("linear") && factor.is_some_and(|f| f > 0.0)
+            }
+        }
+    }
+
+    /// What a declared scaling stretches positions by.
+    #[must_use]
+    pub fn factor(&self) -> f32 {
+        match self {
+            Self::Declared {
+                factor: Some(factor),
+                ..
+            } => *factor,
+            _ => 1.0,
+        }
+    }
+}
+
 /// The tensor llama.cpp writes when a model needs `llama3` frequency scaling.
-const ROPE_FREQS_TENSOR: &str = "rope_freqs.weight";
+pub const ROPE_FREQS_TENSOR: &str = "rope_freqs.weight";
 
 /// What a GGUF file says about itself, before anything is loaded.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -72,15 +97,20 @@ pub struct GgufInfo {
     pub embedding_length: Option<u32>,
     pub head_count: Option<u32>,
     pub head_count_kv: Option<u32>,
+    /// The size of one attention head, where the file says: Qwen3's is not
+    /// `embedding_length / head_count`.
+    pub key_length: Option<u32>,
+    /// Above zero in a mixture-of-experts model.
+    pub expert_count: Option<u32>,
     pub rope_freq_base: Option<f32>,
     pub rms_norm_eps: Option<f32>,
     /// Present when the file embeds a chat template.
     pub has_chat_template: bool,
     /// Total size of the tensor data, for the memory pre-check.
     pub tensor_bytes: u64,
-    /// Present when the file asks for RoPE frequency scaling. The forward pass
-    /// in this build does not apply any, so this is a quality warning rather
-    /// than a detail.
+    /// Present when the file asks for RoPE frequency scaling. One the forward
+    /// pass does not apply ([`RopeScaling::is_applied`]) is a quality warning
+    /// rather than a detail.
     pub rope_scaling: Option<RopeScaling>,
 }
 
@@ -88,10 +118,18 @@ impl GgufInfo {
     /// Head dimension, needed to size the KV cache.
     #[must_use]
     pub fn head_dim(&self) -> Option<u32> {
-        match (self.embedding_length, self.head_count) {
-            (Some(e), Some(h)) if h > 0 => Some(e / h),
-            _ => None,
-        }
+        self.key_length
+            .or_else(|| match (self.embedding_length, self.head_count) {
+                (Some(e), Some(h)) if h > 0 => Some(e / h),
+                _ => None,
+            })
+    }
+
+    /// The scaling this build would leave out, for the user to be told.
+    #[must_use]
+    pub fn ignored_rope_scaling(&self) -> Option<String> {
+        let scaling = self.rope_scaling.as_ref().filter(|s| !s.is_applied());
+        scaling.map(ToString::to_string)
     }
 }
 
@@ -196,6 +234,8 @@ pub fn inspect(path: impl AsRef<Path>) -> Result<GgufInfo> {
         embedding_length: meta_u32(&content, &[&key("embedding_length")]),
         head_count: meta_u32(&content, &[&key("attention.head_count")]),
         head_count_kv: meta_u32(&content, &[&key("attention.head_count_kv")]),
+        key_length: meta_u32(&content, &[&key("attention.key_length")]),
+        expert_count: meta_u32(&content, &[&key("expert_count")]),
         rope_freq_base: meta_f32(&content, &[&key("rope.freq_base")]),
         rms_norm_eps: meta_f32(&content, &[&key("attention.layer_norm_rms_epsilon")]),
         has_chat_template: content.metadata.contains_key("tokenizer.chat_template"),
@@ -205,7 +245,7 @@ pub fn inspect(path: impl AsRef<Path>) -> Result<GgufInfo> {
     })
 }
 
-/// Detect RoPE scaling the forward pass would ignore.
+/// The RoPE scaling the file asks for.
 ///
 /// Two encodings, because converters use both. Llama 3.1 and 3.2 have their
 /// factors precomputed into a tensor; linear and YARN scaling are declared in
@@ -324,17 +364,25 @@ fn validate(content: &gguf_file::Content, path: &str, file_size: u64) -> Result<
     Ok(())
 }
 
+/// The architectures [`crate::transformer`] runs.
+const SUPPORTED: [&str; 3] = ["llama", "qwen2", "qwen3"];
+
 /// Reject an architecture this build has no model code for.
 ///
 /// # Errors
-/// Fails for anything but `llama`.
+/// Fails for anything but [`SUPPORTED`], and for mixture-of-experts models.
 pub fn require_supported(info: &GgufInfo) -> Result<()> {
-    if info.architecture == "llama" {
+    let experts = info.expert_count.is_some_and(|n| n > 0);
+    if SUPPORTED.contains(&info.architecture.as_str()) && !experts {
         return Ok(());
+    }
+    let mut declared = info.architecture.clone();
+    if experts {
+        declared.push_str(" with a mixture of experts");
     }
     Err(EngineError::UnsupportedArchitecture(
         info.path.display().to_string(),
-        info.architecture.clone(),
+        declared,
     ))
 }
 

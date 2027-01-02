@@ -42,7 +42,7 @@ pub enum EngineError {
     #[error("tensor {name} has shape {shape:?}, whose element count overflows")]
     ShapeOverflow { name: String, shape: Vec<usize> },
 
-    #[error("this build supports the llama architecture only; {0} declares {1}")]
+    #[error("this build runs Llama, Qwen2 and Qwen3 models (Qwen2.5 too); {0} declares {1}")]
     UnsupportedArchitecture(String, String),
 
     #[error("{path} is missing the required metadata key {key}")]

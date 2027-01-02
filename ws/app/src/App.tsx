@@ -84,7 +84,8 @@ export default function App() {
   const [thread, setThread] = useState<Thread | null>(null);
   const [models, setModels] = useState<ModelOption[]>([]);
   const modelNames = useMemo(() => new Map(models.map((m) => [m.model_id, m.display_name])), [models]);
-  const chatOnly = !!thread && models.find((m) => modelKey(m) === modelKey(thread))?.tools === false;
+  const chatModel = thread && models.find((m) => modelKey(m) === modelKey(thread));
+  const chatOnly = chatModel?.tools === false;
 
   // While a turn streams, the reply lives here rather than in `thread`: the
   // message row does not exist until it completes.
@@ -737,10 +738,10 @@ export default function App() {
    *  model last picked (or a Claude when `claude`, which /understand needs).
    *  With `coordinate`, the agent leads a team. */
   const startAgent = async (folder: string, file: string | null, title: string, message: string, { claude = false, coordinate = false } = {}) => {
-    // Without tools it could only talk about the work.
-    const able = models.filter((m) => m.tools);
+    // Without tools it could only talk about the work, and a local model has no room for it.
+    const able = models.filter((m) => m.team);
     if (models.length && !able.length) {
-      const yes = await ask("This needs a model that can work on files, and yours can only chat here. Add a key for Anthropic, OpenAI or Gemini, or an endpoint such as OpenRouter.\n\nOpen Settings to add one?");
+      const yes = await ask("This needs a larger model: yours can only chat here, or work on files alone. Add a key for Anthropic, OpenAI or Gemini, or an endpoint such as OpenRouter.\n\nOpen Settings to add one?");
       return setShowSettings(yes);
     }
     if (running.current) {
@@ -1268,6 +1269,7 @@ export default function App() {
               onStop={onStop}
               busy={busy}
               chatOnly={chatOnly}
+              alone={chatModel?.team === false}
               badPicks={badPicks}
               onFixPicks={() => setShowSettings(true)}
             />

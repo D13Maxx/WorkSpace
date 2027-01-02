@@ -92,8 +92,8 @@ Restart Workspace after installing so it sees the new PATH.
    `gemini`, or under **OpenAI-compatible endpoints** add one such as
    OpenRouter (`https://openrouter.ai/api/v1`) or Groq
    (`https://api.groq.com/openai/v1`).
-   You can also load a local `.gguf` model instead, to chat with: work on
-   files needs one of the others for now.
+   You can also load a local `.gguf` model instead. Most Qwen and Llama ones
+   can work on files too, though builds and teams need one of the others.
 2. Pick a model at the top of a chat and start talking.
 3. Open a folder (or clone a repo) from the buttons above the file tree to
    edit its files and let the agent work on them. Edits show as diffs with

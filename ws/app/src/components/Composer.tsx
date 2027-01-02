@@ -7,15 +7,17 @@ interface Props {
   busy: boolean;
   /** The chat's model cannot use tools through its connection. */
   chatOnly: boolean;
+  /** It cannot lead a team, whether or not it has tools. */
+  alone: boolean;
   /** The team's picked models that can no longer be used. */
   badPicks: string[];
   onFixPicks: () => void;
 }
 
-export function Composer({ onSend, onStop, busy, chatOnly, badPicks, onFixPicks }: Props) {
+export function Composer({ onSend, onStop, busy, chatOnly, alone, badPicks, onFixPicks }: Props) {
   const [text, setText] = useState("");
   const [ticked, setCoordinate] = useState(false);
-  const coordinate = ticked && !chatOnly;
+  const coordinate = ticked && !alone;
 
   // With Coordinate on, an empty message carries on with the saved plan.
   const canSend = !!text.trim() || coordinate;
@@ -69,9 +71,13 @@ export function Composer({ onSend, onStop, busy, chatOnly, badPicks, onFixPicks 
         <div className="composer-actions">
           <label
             className="coordinate-toggle"
-            title="The model plans the task in .ws/plan.md, sends workers to do the parts side by side, checks their work and keeps the plan up to date"
+            title={
+              alone
+                ? "This model works alone: pick a larger one for a team"
+                : "The model plans the task in .ws/plan.md, sends workers to do the parts side by side, checks their work and keeps the plan up to date"
+            }
           >
-            <input type="checkbox" checked={coordinate} disabled={chatOnly} onChange={(e) => setCoordinate(e.target.checked)} />
+            <input type="checkbox" checked={coordinate} disabled={alone} onChange={(e) => setCoordinate(e.target.checked)} />
             Coordinate
           </label>
           {busy ? (

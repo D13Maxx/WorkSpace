@@ -52,10 +52,10 @@ hex = "0.4.3"
 base64 = "0.23.1"
 bytes = "1"
 
-# Local inference. candle-transformers is the reference
-# implementation of the Llama forward pass; the shipped model code is meant
-# to be hand-written, so it is staged to be replaced behind the same trait.
+# Local inference. candle-transformers' reference models are only what the
+# engine's own forward pass is tested against.
 candle-core = "0.11.0"
+candle-nn = "0.11.0"
 candle-transformers = "0.11.0"
 # Must match the version candle-core resolves to (0.22.x). Two copies of
 # tokenizers in one build are two different `Tokenizer` types, and candle's
@@ -64,8 +64,9 @@ tokenizers = { version = "0.22.2", default-features = false, features = ["onig"]
 # No "loader": that feature is filesystem template loading, which is exactly
 # what a sandboxed chat template must not have. "fuel"
 # gates the instruction limit; "json" provides the tojson filter that
-# tool-calling templates reference.
-minijinja = { version = "2.24.0", default-features = true, features = ["fuel", "json"] }
+# tool-calling templates reference, and "preserve_order" keeps a tool's parts in
+# the order the model was trained on.
+minijinja = { version = "2.24.0", default-features = true, features = ["fuel", "json", "preserve_order"] }
 sysinfo = "0.39.6"
 # Only to size the worker pool. candle dispatches CPU work through rayon, so
 # this is the one lever on thread count that does not require mutating the

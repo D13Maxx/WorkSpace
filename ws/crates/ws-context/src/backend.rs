@@ -284,6 +284,13 @@ pub trait ChatBackend: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// Whether `model` can lead a team or work in one. One that cannot, though
+    /// it takes tools, has little room: it is given only the tools for working
+    /// on files, and less of everything else.
+    fn supports_teams(&self, model: &ModelRef) -> bool {
+        self.supports_tools(model)
+    }
+
     /// How long a reply may go without a word before it is given up on; none
     /// for a model on this computer or network, which can be reading a long
     /// prompt, or be busy with another worker's, for as long as it takes.

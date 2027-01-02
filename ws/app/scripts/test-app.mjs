@@ -25,7 +25,7 @@ const { EditorView } = await import("codemirror");
 
 const chats = ["Chat A", "Chat B"].map((title) => ({ id: title, title, backend: "anthropic", model_id: "m" }));
 chats.push({ id: "Chat C", title: "Chat C", backend: "local", model_id: "llama" });
-const model = (backend, model_id, tools) => ({ backend, model_id, display_name: model_id, unprofiled: false, listed: true, tools });
+const model = (backend, model_id, tools) => ({ backend, model_id, display_name: model_id, unprofiled: false, listed: true, tools, team: tools && backend !== "local" });
 const message = (id, role, text) => ({
   id, role, text, reasoning: null, status: "complete", failure_reason: null, model_id: "m",
   branch_index: 1, branch_total: 1, skill: null, tool_calls: [], tool_results: [],
@@ -175,6 +175,21 @@ await openChat("Chat C");
 assert.ok(/only chat/.test(chat()), "nothing says that this model cannot work on files");
 assert.ok(coordinate().disabled);
 assert.ok([...page.querySelectorAll("main option")].some((o) => /^llama.*chat only/.test(o.textContent)));
+// A local model with tools works on files, but alone.
+const was = replies.list_models;
+let hours = 0;
+const refreshModels = async () => {
+  const now = Date.now;
+  hours += 1;
+  Date.now = () => now() + hours * 60 * 60 * 1000;
+  await act(async () => window.dispatchEvent(new window.Event("focus"))); // Back after another hour: models are asked for again.
+  await settle();
+  Date.now = now;
+};
+replies.list_models = () => [model("anthropic", "m", true), model("local", "llama", true)];
+await refreshModels();
+assert.ok(!/only chat/.test(chat()) && coordinate().disabled, "a local model with tools is offered a team, or called chat only");
+replies.list_models = was;
 // Nor does it get the work a build starts, though it was the last one picked.
 window.localStorage.setItem("ws.lastModel", JSON.stringify({ backend: "local", modelId: "llama" }));
 calls = [];
@@ -185,11 +200,7 @@ await turn.end();
 await settle();
 // With only such models a build does not start, and the user hears why.
 replies.list_models = () => [model("local", "llama", false)];
-const now = Date.now;
-Date.now = () => now() + 60 * 60 * 1000;
-await act(async () => window.dispatchEvent(new window.Event("focus"))); // Back after an hour: models are asked for again.
-await settle();
-Date.now = now;
+await refreshModels();
 calls = [];
 dialogs = [];
 answer = "Cancel";

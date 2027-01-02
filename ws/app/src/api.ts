@@ -245,6 +245,8 @@ export interface ModelOption {
   listed: boolean;
   /** False when it can only chat: its connection carries no tools, so it cannot work on files. */
   tools: boolean;
+  /** Can lead a team or work in one. False for local models, which work alone. */
+  team: boolean;
 }
 
 /** The model last picked in a chat. Work that starts without one (a new
@@ -352,6 +354,8 @@ export interface LocalModelInfo {
   /** Set when the file needs RoPE scaling this build does not apply. */
   ignored_rope_scaling: string | null;
   file_size_bytes: number;
+  /** The context a load would choose now; the estimate is for it. */
+  default_context_cap: number;
   estimated_bytes: number;
   available_bytes: number;
   fits: boolean;
@@ -368,7 +372,8 @@ export interface LoadedModel {
   threads: number;
   weights_bytes: number;
   kv_cache_bytes: number;
-  truncatable_cache: boolean;
+  /** Can work on files, not only chat. */
+  tools: boolean;
   max_context_cap: number;
   ignored_rope_scaling: string | null;
 }

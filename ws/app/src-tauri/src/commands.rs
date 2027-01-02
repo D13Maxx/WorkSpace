@@ -140,6 +140,8 @@ pub struct ModelOption {
     pub listed: bool,
     /// False when it can only chat: its connection carries no tools.
     pub tools: bool,
+    /// Whether it can lead a team or work in one. Local models work alone.
+    pub team: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -678,6 +680,7 @@ fn model_options(
     profiled: Vec<(ModelRef, bool)>,
     unprofiled: impl Fn(&ModelRef) -> bool,
     tools: impl Fn(&ModelRef) -> bool,
+    team: impl Fn(&ModelRef) -> bool,
 ) -> Vec<ModelOption> {
     let local = |m: &ModelRef| m.backend.as_str() == crate::state::LOCAL;
     let answered: HashSet<BackendId> = listed.iter().map(|i| i.model.backend.clone()).collect();
@@ -694,6 +697,7 @@ fn model_options(
                 unprofiled: !local(&info.model) && unprofiled(&info.model),
                 listed: !local(&info.model),
                 tools: tools(&info.model),
+                team: team(&info.model),
                 model_id: info.model.model_id,
             });
         }
@@ -702,6 +706,7 @@ fn model_options(
         if (local(&model) || !answered.contains(&model.backend)) && seen.insert(model.clone()) {
             options.push(ModelOption {
                 tools: tools(&model),
+                team: team(&model),
                 backend: model.backend.to_string(),
                 display_name: model.model_id.clone(),
                 model_id: model.model_id,
@@ -771,6 +776,7 @@ pub async fn list_models(state: State<'_, AppState>) -> CmdResult<Vec<ModelOptio
         profiled,
         |m| profiles.is_unprofiled(m),
         |m| state.orchestrator.tools_enabled(m),
+        |m| state.orchestrator.teams_enabled(m),
     ))
 }
 
@@ -1022,7 +1028,9 @@ pub struct LocalModelInfo {
     /// Set when the file needs RoPE scaling this build does not apply.
     pub ignored_rope_scaling: Option<String>,
     pub file_size_bytes: u64,
-    /// Estimated memory at the default context cap, and whether it fits now.
+    /// The context a load would choose now, its estimated memory, and whether
+    /// that fits.
+    pub default_context_cap: u32,
     pub estimated_bytes: u64,
     pub available_bytes: u64,
     pub fits: bool,
@@ -1040,9 +1048,8 @@ pub struct LoadedModelDto {
     pub threads: usize,
     pub weights_bytes: u64,
     pub kv_cache_bytes: u64,
-    /// True when a shared prefix can be partially reused.
-    /// False means editing an earlier turn re-reads the prompt.
-    pub truncatable_cache: bool,
+    /// Whether it can work on files, not only chat.
+    pub tools: bool,
     /// The largest context cap this build can address.
     pub max_context_cap: u32,
     /// Set when the loaded file needs RoPE scaling this build does not apply.
@@ -1060,8 +1067,8 @@ fn to_dto(info: &ws_engine::LoadedInfo) -> LoadedModelDto {
         threads: info.threads,
         weights_bytes: info.memory.weights_bytes,
         kv_cache_bytes: info.memory.kv_cache_bytes,
-        truncatable_cache: info.truncatable_cache,
-        max_context_cap: ws_engine::REFERENCE_MAX_POSITIONS,
+        tools: info.calls.is_some(),
+        max_context_cap: ws_engine::MAX_CONTEXT_CAP,
         ignored_rope_scaling: info.ignored_rope_scaling.clone(),
     }
 }
@@ -1087,11 +1094,8 @@ pub async fn inspect_local_model(
     let info = state.local.engine().inspect(path).await.map_err(err)?;
 
     let supported = ws_engine::gguf::require_supported(&info);
-    let estimate = ws_engine::memory::estimate(
-        &info,
-        ws_engine::DEFAULT_CONTEXT_CAP,
-        ws_engine::KvDType::default(),
-    );
+    let default_context_cap = ws_engine::memory::default_cap(&info);
+    let estimate = ws_engine::memory::estimate(&info, default_context_cap);
     let available = ws_engine::memory::available_memory();
 
     Ok(LocalModelInfo {
@@ -1103,8 +1107,9 @@ pub async fn inspect_local_model(
         quant_summary: info.quant_summary.clone(),
         context_length: info.context_length,
         has_chat_template: info.has_chat_template,
-        ignored_rope_scaling: info.rope_scaling.as_ref().map(ToString::to_string),
+        ignored_rope_scaling: info.ignored_rope_scaling(),
         file_size_bytes: info.file_size,
+        default_context_cap,
         estimated_bytes: estimate.total_bytes,
         available_bytes: available,
         fits: estimate.total_bytes <= available,
@@ -1119,7 +1124,7 @@ pub async fn load_local_model(
     context_cap: Option<u32>,
 ) -> CmdResult<LoadedModelDto> {
     let opts = ws_engine::LoadOptions {
-        context_cap: context_cap.unwrap_or(ws_engine::DEFAULT_CONTEXT_CAP),
+        context_cap,
         ..ws_engine::LoadOptions::default()
     };
     let info = state
@@ -1725,7 +1730,7 @@ mod tests {
         ];
         let listed = offered("openrouter", &["a"]).1;
         let tools = |m: &ModelRef| m.backend.as_str() == "openrouter";
-        let shown: Vec<_> = model_options(listed, profiled, |_| false, tools)
+        let shown: Vec<_> = model_options(listed, profiled, |_| false, tools, |_| false)
             .into_iter()
             .map(|o| (o.display_name, o.listed, o.tools))
             .collect();

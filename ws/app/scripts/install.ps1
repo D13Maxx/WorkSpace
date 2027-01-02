@@ -19,6 +19,10 @@ if (Get-Process Workspace, FRIDAY -ErrorAction SilentlyContinue) {
 $strawberry = 'C:\Strawberry\perl\bin\perl.exe'
 if (-not $env:PERL -and (Test-Path $strawberry)) { $env:PERL = $strawberry }
 
+# For this computer's own processor: without its AVX2 instructions, a local model
+# is about five times slower. Only for a copy built where it runs.
+if (-not $env:RUSTFLAGS) { $env:RUSTFLAGS = '-C target-cpu=native' }
+
 Write-Host 'Building a release copy (several minutes the first time)...'
 Push-Location $app
 try {

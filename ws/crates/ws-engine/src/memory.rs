@@ -12,6 +12,7 @@
 
 use crate::error::{EngineError, Result};
 use crate::gguf::GgufInfo;
+use crate::model::DEFAULT_CONTEXT_CAP;
 use serde::{Deserialize, Serialize};
 
 /// Headroom over the computed total, for activations, the tokenizer, the
@@ -20,27 +21,8 @@ const OVERHEAD_PERCENT: u64 = 10;
 
 const MIB: u64 = 1024 * 1024;
 
-/// Element type of the KV cache.
-///
-/// F16 halves the cache at a precision cost the parity suite is sensitive to,
-/// which is why F32 exists as an option rather than only as a default.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum KvDType {
-    #[default]
-    F16,
-    F32,
-}
-
-impl KvDType {
-    #[must_use]
-    pub fn bytes_per_element(self) -> u64 {
-        match self {
-            Self::F16 => 2,
-            Self::F32 => 4,
-        }
-    }
-}
+/// The KV cache holds 32-bit floats.
+const BYTES_PER_ELEMENT: u64 = 4;
 
 /// What a load would cost, broken down so the user can see where it goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,14 +44,14 @@ impl MemoryEstimate {
 
 /// Bytes the KV cache occupies at a given context length.
 ///
-/// `2 x n_layers x n_kv_heads x head_dim x context x bytes_per_element`: one
+/// `2 x n_layers x n_kv_heads x head_dim x context x 4`: one
 /// tensor each for keys and values, per layer, sized to the cap up front so a
 /// long conversation cannot fail an allocation halfway through.
 ///
 /// Saturating throughout: the inputs come from a file that may be lying, and
 /// an overflow here would wrap into a small number that then passes the check.
 #[must_use]
-pub fn kv_cache_bytes(info: &GgufInfo, context_cap: u32, kv_dtype: KvDType) -> u64 {
+pub fn kv_cache_bytes(info: &GgufInfo, context_cap: u32) -> u64 {
     let layers = u64::from(info.block_count.unwrap_or(0));
     // Absent `head_count_kv` means no grouped-query attention, so KV heads
     // equal query heads.
@@ -80,14 +62,14 @@ pub fn kv_cache_bytes(info: &GgufInfo, context_cap: u32, kv_dtype: KvDType) -> u
         .saturating_mul(kv_heads)
         .saturating_mul(head_dim)
         .saturating_mul(u64::from(context_cap))
-        .saturating_mul(kv_dtype.bytes_per_element())
+        .saturating_mul(BYTES_PER_ELEMENT)
 }
 
 /// What loading this model at this context cap would need.
 #[must_use]
-pub fn estimate(info: &GgufInfo, context_cap: u32, kv_dtype: KvDType) -> MemoryEstimate {
+pub fn estimate(info: &GgufInfo, context_cap: u32) -> MemoryEstimate {
     let weights_bytes = info.tensor_bytes;
-    let kv_cache_bytes = kv_cache_bytes(info, context_cap, kv_dtype);
+    let kv_cache_bytes = kv_cache_bytes(info, context_cap);
     let subtotal = weights_bytes.saturating_add(kv_cache_bytes);
     let overhead_bytes = subtotal / 100 * OVERHEAD_PERCENT;
 
@@ -124,8 +106,8 @@ pub fn default_threads() -> usize {
 /// # Errors
 /// Returns [`EngineError::NotEnoughMemory`] when the estimate exceeds what is
 /// available, naming a context cap that would fit.
-pub fn check(info: &GgufInfo, context_cap: u32, kv_dtype: KvDType) -> Result<MemoryEstimate> {
-    let estimate = estimate(info, context_cap, kv_dtype);
+pub fn check(info: &GgufInfo, context_cap: u32) -> Result<MemoryEstimate> {
+    let estimate = estimate(info, context_cap);
     let available = available_memory();
 
     if estimate.total_bytes <= available {
@@ -137,8 +119,18 @@ pub fn check(info: &GgufInfo, context_cap: u32, kv_dtype: KvDType) -> Result<Mem
         needed_mib: estimate.total_mib(),
         available_mib: available / MIB,
         context_cap,
-        suggested_cap: largest_fitting_cap(info, kv_dtype, available),
+        suggested_cap: largest_fitting_cap(info, available),
     })
+}
+
+/// The context cap for a load that names none: the largest up to
+/// [`crate::model::DEFAULT_CONTEXT_CAP`] that fits now, or that one if none
+/// does, so the refusal has numbers to show.
+#[must_use]
+pub fn default_cap(info: &GgufInfo) -> u32 {
+    largest_fitting_cap(info, available_memory())
+        .unwrap_or(DEFAULT_CONTEXT_CAP)
+        .min(DEFAULT_CONTEXT_CAP)
 }
 
 /// The largest context cap that would fit in `available`, rounded down to a
@@ -146,12 +138,12 @@ pub fn check(info: &GgufInfo, context_cap: u32, kv_dtype: KvDType) -> Result<Mem
 ///
 /// Without this the error tells the user to lower the cap but not to what, and
 /// they are left bisecting by hand.
-fn largest_fitting_cap(info: &GgufInfo, kv_dtype: KvDType, available: u64) -> Option<u32> {
+fn largest_fitting_cap(info: &GgufInfo, available: u64) -> Option<u32> {
     // Candidates rather than solving for it: these are the values the UI
     // offers, so suggesting anything else would not be selectable.
     [32_768u32, 16_384, 8_192, 4_096, 2_048, 1_024, 512]
         .into_iter()
-        .find(|cap| estimate(info, *cap, kv_dtype).total_bytes <= available)
+        .find(|cap| estimate(info, *cap).total_bytes <= available)
 }
 
 #[cfg(test)]
@@ -175,6 +167,8 @@ mod tests {
             embedding_length: Some(2_048),
             head_count: Some(32),
             head_count_kv: Some(8),
+            key_length: None,
+            expert_count: None,
             rope_freq_base: Some(500_000.0),
             rms_norm_eps: Some(1e-5),
             has_chat_template: true,
@@ -186,21 +180,14 @@ mod tests {
     #[test]
     fn the_kv_cache_matches_the_specs_worked_example() {
         // 16 layers, 8 KV heads, head dim 64, 8192 tokens, F32 -> about 512 MiB.
-        let bytes = kv_cache_bytes(&info(), 8_192, KvDType::F32);
+        let bytes = kv_cache_bytes(&info(), 8_192);
         assert_eq!(bytes / MIB, 512, "got {bytes} bytes");
     }
 
     #[test]
-    fn f16_halves_the_cache() {
-        let f32_bytes = kv_cache_bytes(&info(), 8_192, KvDType::F32);
-        let f16_bytes = kv_cache_bytes(&info(), 8_192, KvDType::F16);
-        assert_eq!(f16_bytes * 2, f32_bytes);
-    }
-
-    #[test]
     fn the_cache_grows_linearly_with_the_context_cap() {
-        let at_4k = kv_cache_bytes(&info(), 4_096, KvDType::F16);
-        let at_8k = kv_cache_bytes(&info(), 8_192, KvDType::F16);
+        let at_4k = kv_cache_bytes(&info(), 4_096);
+        let at_8k = kv_cache_bytes(&info(), 8_192);
         assert_eq!(at_4k * 2, at_8k, "this is what makes lowering the cap work");
     }
 
@@ -211,8 +198,8 @@ mod tests {
         let mut no_gqa = info();
         no_gqa.head_count_kv = Some(32);
         assert_eq!(
-            kv_cache_bytes(&no_gqa, 8_192, KvDType::F16),
-            kv_cache_bytes(&info(), 8_192, KvDType::F16) * 4
+            kv_cache_bytes(&no_gqa, 8_192),
+            kv_cache_bytes(&info(), 8_192) * 4
         );
     }
 
@@ -222,7 +209,7 @@ mod tests {
         bare.block_count = None;
         bare.head_count = None;
         bare.head_count_kv = None;
-        assert_eq!(kv_cache_bytes(&bare, 8_192, KvDType::F16), 0);
+        assert_eq!(kv_cache_bytes(&bare, 8_192), 0);
     }
 
     #[test]
@@ -235,7 +222,7 @@ mod tests {
         huge.head_count_kv = Some(u32::MAX);
         huge.embedding_length = Some(u32::MAX);
         assert_eq!(
-            kv_cache_bytes(&huge, u32::MAX, KvDType::F32),
+            kv_cache_bytes(&huge, u32::MAX),
             u64::MAX,
             "must saturate, never wrap"
         );
@@ -243,7 +230,7 @@ mod tests {
 
     #[test]
     fn the_estimate_adds_ten_percent_over_weights_and_cache() {
-        let e = estimate(&info(), 8_192, KvDType::F16);
+        let e = estimate(&info(), 8_192);
         assert_eq!(e.weights_bytes, 1_300_000_000);
         let subtotal = e.weights_bytes + e.kv_cache_bytes;
         assert!(
@@ -259,7 +246,7 @@ mod tests {
         let mut enormous = info();
         enormous.tensor_bytes = u64::MAX / 2;
 
-        let err = check(&enormous, 8_192, KvDType::F16).unwrap_err();
+        let err = check(&enormous, 8_192).unwrap_err();
         let EngineError::NotEnoughMemory {
             needed_mib,
             available_mib,
@@ -286,14 +273,14 @@ mod tests {
         big.head_count_kv = Some(64);
         big.embedding_length = Some(8_192);
 
-        match check(&big, 32_768, KvDType::F32) {
+        match check(&big, 32_768) {
             Err(EngineError::NotEnoughMemory {
                 suggested_cap: Some(cap),
                 ..
             }) => {
                 assert!(cap < 32_768, "the suggestion must be smaller");
                 assert!(
-                    check(&big, cap, KvDType::F32).is_ok(),
+                    check(&big, cap).is_ok(),
                     "a suggested cap of {cap} must itself pass"
                 );
             }
@@ -310,7 +297,7 @@ mod tests {
         let mut small = info();
         small.tensor_bytes = 64 * MIB;
         small.block_count = Some(4);
-        let e = check(&small, 512, KvDType::F16).unwrap();
+        let e = check(&small, 512).unwrap();
         assert!(e.total_bytes > 0);
     }
 

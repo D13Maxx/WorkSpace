@@ -68,6 +68,8 @@ pub struct FakeBackend {
     pub recorder: Arc<Mutex<Recorder>>,
     profiles: Arc<dyn ModelProfiles>,
     tools: bool,
+    /// Uses tools but works in no team, as a local model does.
+    alone: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Debug for FakeBackend {
@@ -87,6 +89,7 @@ impl FakeBackend {
             recorder: Arc::new(Mutex::new(Recorder::default())),
             profiles,
             tools: true,
+            alone: Arc::default(),
         }
     }
 
@@ -95,6 +98,11 @@ impl FakeBackend {
     pub fn without_tools(mut self) -> Self {
         self.tools = false;
         self
+    }
+
+    /// Behave like a model that works alone; works on a shared fake.
+    pub fn works_alone(&self) {
+        self.alone.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Impersonate a particular provider's opaque blocks.
@@ -189,6 +197,10 @@ impl ChatBackend for FakeBackend {
 
     fn supports_tools(&self, _model: &ModelRef) -> bool {
         self.tools
+    }
+
+    fn supports_teams(&self, _model: &ModelRef) -> bool {
+        self.tools && !self.alone.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     async fn stream(

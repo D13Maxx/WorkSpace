@@ -2,8 +2,7 @@
 //!
 //! The loop is hand-written and stays: chunked prefill with progress and
 //! cancellation between chunks, then one token at a time until something says
-//! stop. Only the `forward` calls it makes go through the model, so this is
-//! unchanged when the hand-written model replaces the reference one.
+//! stop. Only the `forward` calls it makes go through the model.
 //!
 //! Cancellation is checked between chunks rather than inside them because a
 //! chunk is one matmul-bound forward pass with no safe point in the middle.
@@ -12,7 +11,7 @@
 
 use crate::cache;
 use crate::error::{EngineError, Result};
-use crate::model::{CACHE_ABILITY, LoadedModel};
+use crate::model::LoadedModel;
 use crate::sampler::{Sampler, SamplingParams};
 use tokio_util::sync::CancellationToken;
 use ws_context::backend::{BackendEvent, StopReason};
@@ -63,7 +62,7 @@ pub fn generate(
     }
 
     // 1. Decide what the cache can save us.
-    let plan = cache::plan(model.cached_tokens(), prompt, CACHE_ABILITY);
+    let plan = cache::plan(model.cached_tokens(), prompt);
     model.apply_plan(plan);
 
     let reused = u32::try_from(plan.reused()).unwrap_or(u32::MAX);

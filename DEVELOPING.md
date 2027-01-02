@@ -92,6 +92,17 @@ cargo run -p ws-engine-cli -- inspect path/to/model.gguf
 cargo run -p ws-engine-cli -- chat path/to/model.gguf --system "Be brief."
 ```
 
+Add `--release`, and set `RUSTFLAGS="-C target-cpu=native"`: without this
+processor's AVX2 instructions a model runs about five times slower. `install.ps1`
+does both; the published installers are built for any processor, so local models
+are slow in them.
+
+To see a real model use tools (never run in CI):
+
+```bash
+WS_TEST_GGUF=path/to/model.gguf cargo test -p ws-engine --release --features live-model --test live_model -- --nocapture
+```
+
 `chat` reports prefill and decode rates per turn, and how much of the prompt
 came from the KV cache rather than being read again.
 
@@ -127,7 +138,7 @@ ws/
     ws-store/       SQLite, blobs, migrations
     ws-secrets/     OS credential store
     ws-providers/   API adapters (Anthropic, OpenAI, Gemini, compatible)
-    ws-engine/      local inference engine: GGUF, tokenizer, template, sampler
+    ws-engine/      local inference engine: GGUF, tokenizer, template, model, sampler
     ws-engine-cli/  standalone engine harness
     ws-tools/       the agent's file, search, git and command tools
     ws-mcp/         tool servers (MCP)
