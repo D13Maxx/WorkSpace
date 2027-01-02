@@ -13,6 +13,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use tokio_util::sync::CancellationToken;
 use ws_context::ToolSpec;
 use ws_core::{Change, ToolHost, ToolOutput};
 
@@ -142,24 +143,25 @@ impl ws_codemode::Host for Scripted {
             _ => return Err("a tool's arguments must be an object".to_owned()),
         };
         // An editing tool names its file: snapshot it, so the edit can be undone.
+        // Noted before the call, in case the script is stopped during it.
         let path = self.mode.tools.file_for(&t.spec.name, &arguments);
-        let before = path
-            .as_deref()
-            .and_then(|p| ws_core::edits::snapshot(p).ok());
+        let noted = path.and_then(|path| {
+            let before = ws_core::edits::snapshot(&path).ok()?;
+            let mut changes = self.changes.lock().ok()?;
+            changes.push(Change {
+                path: path.clone(),
+                after: before.clone(),
+                before,
+            });
+            Some((changes.len() - 1, path))
+        });
         let out = self.mode.tools.call(&t.spec.name, arguments).await;
-        if let (Some(path), Some(before)) = (path, before) {
-            match ws_core::edits::snapshot(&path) {
-                Ok(after) if after != before => {
-                    if let Ok(mut changes) = self.changes.lock() {
-                        changes.push(Change {
-                            path,
-                            before,
-                            after,
-                        });
-                    }
-                }
-                _ => {}
-            }
+        if let Some((at, path)) = noted
+            && let Ok(after) = ws_core::edits::snapshot(&path)
+            && let Ok(mut changes) = self.changes.lock()
+            && let Some(change) = changes.get_mut(at)
+        {
+            change.after = after;
         }
         if out.is_error {
             return Err(out.text);
@@ -269,6 +271,15 @@ impl ToolHost for CodeMode {
     }
 
     async fn call(&self, name: &str, args: serde_json::Value) -> ToolOutput {
+        self.call_until(name, args, &CancellationToken::new()).await
+    }
+
+    async fn call_until(
+        &self,
+        name: &str,
+        args: serde_json::Value,
+        stop: &CancellationToken,
+    ) -> ToolOutput {
         let code = args["code"].as_str().unwrap_or_default();
         match name {
             SEARCH => reported(
@@ -288,7 +299,7 @@ impl ToolHost for CodeMode {
                     approved: self.needs_approval_for(EXECUTE, &args),
                     changes: Mutex::new(Vec::new()),
                 });
-                let out = ws_codemode::run(
+                let script = ws_codemode::run(
                     code,
                     Vec::new(),
                     Some((
@@ -296,14 +307,27 @@ impl ToolHost for CodeMode {
                         host.clone() as Arc<dyn ws_codemode::Host>,
                     )),
                     ws_codemode::Limits::default(),
-                )
-                .await;
-                let changes = host
-                    .changes
-                    .lock()
-                    .map(|mut c| std::mem::take(&mut *c))
-                    .unwrap_or_default();
-                reported(&out, changes)
+                );
+                let changes = || {
+                    let mut all = host
+                        .changes
+                        .lock()
+                        .map_or_else(|_| Vec::new(), |mut c| std::mem::take(&mut *c));
+                    // An edit cut off halfway has not said how the file is now.
+                    for c in all.iter_mut().filter(|c| c.before == c.after) {
+                        if let Ok(now) = ws_core::edits::snapshot(&c.path) {
+                            c.after = now;
+                        }
+                    }
+                    all
+                };
+                tokio::select! {
+                    out = script => reported(&out, changes()),
+                    () = stop.cancelled() => ToolOutput {
+                        changes: changes(),
+                        ..ToolOutput::error(ws_core::STOPPED)
+                    },
+                }
             }
             CALL => {
                 let (Some(server), Some(tool)) = (args["server"].as_str(), args["tool"].as_str())
@@ -319,7 +343,7 @@ impl ToolHost for CodeMode {
                     a @ serde_json::Value::Object(_) => a.clone(),
                     _ => serde_json::json!({}),
                 };
-                self.tools.call(&t.spec.name, arguments).await
+                self.tools.call_until(&t.spec.name, arguments, stop).await
             }
             _ => ToolOutput::error(format!("there is no tool called {name}")),
         }

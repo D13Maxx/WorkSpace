@@ -82,7 +82,7 @@ impl Outcome {
 /// Run `code`, a JavaScript function such as `async () => { ... }`, with
 /// `globals` set as global variables. With a host, the script can call
 /// `name(...args)`: an async function that resolves to the host's answer and
-/// throws its error.
+/// throws its error. Dropping the returned future ends the script.
 pub async fn run(
     code: &str,
     globals: Vec<(String, serde_json::Value)>,
@@ -91,6 +91,9 @@ pub async fn run(
 ) -> Outcome {
     let calls = Arc::new(AtomicUsize::new(0));
     let (tx, rx) = tokio::sync::oneshot::channel();
+    // Closed once nobody waits for the script any more: the user pressed Stop.
+    let (wanted, _waiting) = tokio::sync::watch::channel(());
+    let wanted = Arc::new(wanted);
     // Tool calls run on the caller's runtime: tool servers live there.
     let here = tokio::runtime::Handle::current();
     let code = code.to_owned();
@@ -103,7 +106,17 @@ pub async fn run(
                 .enable_time()
                 .build()
             {
-                Ok(rt) => rt.block_on(sandbox(code, globals, host, limits, here, counted)),
+                Ok(rt) => rt.block_on(async {
+                    let left = wanted.clone();
+                    tokio::select! {
+                        out = sandbox(code, globals, host, limits, here, counted, wanted) => out,
+                        () = left.closed() => Outcome {
+                            result: Err("stopped".to_owned()),
+                            logs: Vec::new(),
+                            calls: 0,
+                        },
+                    }
+                }),
                 Err(e) => Outcome {
                     result: Err(format!("could not start the sandbox: {e}")),
                     logs: Vec::new(),
@@ -138,6 +151,7 @@ async fn sandbox(
     limits: Limits,
     here: tokio::runtime::Handle,
     calls: Arc<AtomicUsize>,
+    wanted: Arc<tokio::sync::watch::Sender<()>>,
 ) -> Outcome {
     let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let fail = |e: String| Outcome {
@@ -177,7 +191,7 @@ async fn sandbox(
             if why != STOP_NONE {
                 stopped.store(why, Ordering::Relaxed);
             }
-            why != STOP_NONE
+            why != STOP_NONE || wanted.is_closed()
         })))
         .await;
     }
@@ -521,6 +535,41 @@ mod tests {
         assert!(out.result.unwrap_err().contains("took over"));
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(running.load(Ordering::Relaxed), 0, "the call was cancelled");
+    }
+
+    /// Stop drops the run. What the script had still to do must not happen.
+    #[tokio::test]
+    async fn a_script_nobody_waits_for_makes_no_more_calls() {
+        struct Count(Arc<AtomicUsize>);
+        #[async_trait::async_trait]
+        impl Host for Count {
+            async fn call(&self, _: serde_json::Value) -> Result<serde_json::Value, String> {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(serde_json::Value::Null)
+            }
+        }
+        for script in [
+            "async () => { for (let i = 0; i < 50; i++) await call(i); }",
+            // Busy with its own work when it is stopped.
+            "async () => { await call(0); const end = Date.now() + 1000; while (Date.now() < end); \
+             for (let i = 0; i < 50; i++) await call(i); }",
+        ] {
+            let done = Arc::new(AtomicUsize::new(0));
+            let host = Arc::new(Count(done.clone())) as Arc<dyn Host>;
+            let running = run(
+                script,
+                Vec::new(),
+                Some(("call".to_owned(), host)),
+                Limits::default(),
+            );
+            let stopped = tokio::time::timeout(Duration::from_millis(500), running).await;
+            assert!(stopped.is_err(), "it was still running");
+            let by_then = done.load(Ordering::Relaxed);
+            assert!(by_then > 0);
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            assert!(done.load(Ordering::Relaxed) <= by_then + 1, "{script}");
+        }
     }
 
     #[tokio::test]

@@ -84,6 +84,22 @@ impl TemplateMessage {
             tool_calls: Vec::new(),
         }
     }
+
+    /// Pass everything in it that came from outside the template through `f`.
+    pub(crate) fn make_text(&mut self, f: &dyn Fn(&str) -> String) {
+        fn each(v: &mut serde_json::Value, f: &dyn Fn(&str) -> String) {
+            match v {
+                serde_json::Value::String(s) => *s = f(s),
+                serde_json::Value::Array(a) => a.iter_mut().for_each(|v| each(v, f)),
+                serde_json::Value::Object(o) => o.values_mut().for_each(|v| each(v, f)),
+                _ => {}
+            }
+        }
+        self.content = f(&self.content);
+        for call in &mut self.tool_calls {
+            each(&mut call.function.arguments, f);
+        }
+    }
 }
 
 #[derive(Debug)]

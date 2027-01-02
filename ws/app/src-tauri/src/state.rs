@@ -528,6 +528,18 @@ impl ws_core::ToolHost for LateTools {
             None => ws_core::ToolOutput::error("tool servers are still starting"),
         }
     }
+
+    async fn call_until(
+        &self,
+        name: &str,
+        args: serde_json::Value,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> ws_core::ToolOutput {
+        match self.current() {
+            Some(t) => t.call_until(name, args, stop).await,
+            None => self.call(name, args).await,
+        }
+    }
 }
 
 /// The skills the agent sees: the user's folder, the pipeline's and the

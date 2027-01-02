@@ -43,6 +43,10 @@ const END_OF_TURN_TOKENS: &[&str] = &[
 /// what we have. Bounds the wait for a UTF-8 sequence that will never complete.
 const MAX_PENDING: usize = 8;
 
+/// Put inside a chat's own marks where they are only text, and taken out again
+/// when encoding. Unicode sets this character aside for uses like this one.
+const TEXT: char = '\u{fdd0}';
+
 #[derive(Debug)]
 pub struct EngineTokenizer {
     inner: Tokenizer,
@@ -50,6 +54,8 @@ pub struct EngineTokenizer {
     stops: BTreeSet<u32>,
     /// Tokens that mark calls and thinking: text, where the file says special.
     tags: BTreeMap<u32, &'static str>,
+    /// The marks a chat is written with, such as `<|im_end|>`.
+    marks: Vec<String>,
     /// Where the vocabulary came from, for the load report.
     source: TokenizerSource,
 }
@@ -120,11 +126,20 @@ impl EngineTokenizer {
             .filter_map(|tag| Some((inner.token_to_id(tag)?, *tag)))
             .collect();
 
+        let marks = inner
+            .get_added_tokens_decoder()
+            .into_values()
+            .map(|t| t.content)
+            // Some files list plain text here too, such as runs of spaces.
+            .filter(|t| t.len() > 1 && t.starts_with(['<', '[']))
+            .collect();
+
         Ok(Self {
             inner,
             bos,
             stops,
             tags,
+            marks,
             source,
         })
     }
@@ -144,6 +159,35 @@ impl EngineTokenizer {
         self.stops.contains(&id)
     }
 
+    /// `text` from a file, a tool or a person, kept from passing for the marks
+    /// around it: one that says `<|im_end|>` could end its turn and go on as
+    /// someone else.
+    #[must_use]
+    pub fn as_text(&self, text: &str) -> String {
+        let mut out = text.to_owned();
+        for mark in &self.marks {
+            if out.contains(mark.as_str()) {
+                let cut = mark.chars().next().map_or(0, char::len_utf8);
+                out = out.replace(mark, &format!("{}{TEXT}{}", &mark[..cut], &mark[cut..]));
+            }
+        }
+        out
+    }
+
+    /// Token ids, with no special tokens added.
+    fn ids(&self, text: &str) -> Result<Vec<u32>> {
+        let mut ids = Vec::new();
+        // Encoded in parts, a mark that is only text is never seen whole.
+        for part in text.split(TEXT).filter(|p| !p.is_empty()) {
+            let part = self.inner.encode(part, false);
+            let part = part.map_err(|e| EngineError::TokenizeFailed {
+                detail: e.to_string(),
+            })?;
+            ids.extend_from_slice(part.get_ids());
+        }
+        Ok(ids)
+    }
+
     /// Encode text rendered by the chat template.
     ///
     /// Special tokens are disabled, because the template has already written
@@ -153,14 +197,7 @@ impl EngineTokenizer {
     /// # Errors
     /// Fails if the text cannot be tokenized.
     pub fn encode_rendered(&self, text: &str) -> Result<Vec<u32>> {
-        let encoding = self
-            .inner
-            .encode(text, false)
-            .map_err(|e| EngineError::TokenizeFailed {
-                detail: e.to_string(),
-            })?;
-        let mut ids = encoding.get_ids().to_vec();
-
+        let mut ids = self.ids(text)?;
         if let Some(bos) = self.bos {
             if ids.first() != Some(&bos) {
                 ids.insert(0, bos);
@@ -174,12 +211,7 @@ impl EngineTokenizer {
     /// # Errors
     /// Fails if the text cannot be tokenized.
     pub fn encode_plain(&self, text: &str) -> Result<Vec<u32>> {
-        self.inner
-            .encode(text, false)
-            .map(|e| e.get_ids().to_vec())
-            .map_err(|e| EngineError::TokenizeFailed {
-                detail: e.to_string(),
-            })
+        self.ids(&self.as_text(text))
     }
 
     /// # Errors

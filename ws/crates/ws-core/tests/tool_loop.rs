@@ -2339,7 +2339,9 @@ async fn a_model_that_works_alone_gets_what_fits_it() {
         "{}",
         read.len()
     );
-    assert!(read.contains(&format!("cut after {kept} lines, {} more", 5000 - kept)));
+    let left = format!("{} more lines follow", 5000 - kept);
+    let next = format!("from_line {} ", kept + 1);
+    assert!(read.contains(&left) && read.contains(&next), "{read}");
     // Of anything else the end too.
     let found = result(&requests[2]);
     assert!(found.starts_with("line 1\n") && found.contains("line 5000"));

@@ -170,16 +170,29 @@ fn first_entries(outline: &str, room: usize) -> &str {
 }
 
 /// The lines of `text` that fit in `room` bytes, and what to do about the rest.
-fn first_lines(text: &str, room: usize) -> String {
+/// Its first line is line `from` of the file.
+fn first_lines(text: &str, room: usize, from: usize) -> String {
     let mut end = boundary(text, room);
     if let Some(at) = text[..end].rfind('\n') {
         end = at + 1;
     }
     let (kept, left) = (text[..end].lines().count(), text[end..].lines().count());
     format!(
-        "{}\n[cut after {kept} lines, {left} more follow: call read_file with from_line to go on]",
-        text[..end].trim_end()
+        "{}\n[cut here, {left} more lines follow: call read_file with from_line {} to go on]",
+        text[..end].trim_end(),
+        from.saturating_add(kept)
     )
+}
+
+/// The line a `read_file` call with these arguments starts at, by the same
+/// reading of them as the tool's.
+fn start_line(args_json: &str) -> usize {
+    let args: serde_json::Value = serde_json::from_str(args_json).unwrap_or_default();
+    let asked = &args["from_line"];
+    let asked = asked
+        .as_u64()
+        .or_else(|| asked.as_str()?.trim().parse().ok());
+    asked.map_or(1, |n| usize::try_from(n).unwrap_or(usize::MAX).max(1))
 }
 
 /// The start and the end of `text`, in `room` bytes.
@@ -658,7 +671,8 @@ impl Orchestrator {
     /// Cut what tools gave to what a small model can take in one go. Of what
     /// `reads` read, the start: the model can go on from there. Of the rest the
     /// end too, which is where a build says what went wrong.
-    fn fit_results(&self, conv: ConvId, results: &mut [Part], reads: &[String]) {
+    /// `reads` gives the line each `read_file` call started at.
+    fn fit_results(&self, conv: ConvId, results: &mut [Part], reads: &HashMap<String, usize>) {
         let Ok(Some(c)) = self.with_store(|s| Ok(s.get_conversation(conv)?)) else {
             return;
         };
@@ -678,8 +692,8 @@ impl Orchestrator {
                     if let Part::Text { text } = part
                         && text.len() > room
                     {
-                        *text = if reads.contains(call_id) {
-                            first_lines(text, room)
+                        *text = if let Some(from) = reads.get(call_id) {
+                            first_lines(text, room, *from)
                         } else {
                             both_ends(text, room)
                         };
@@ -1456,7 +1470,8 @@ impl Orchestrator {
             // Every call gets a result, even after a cancel: a tool call with
             // no result is a request the provider rejects on the next turn.
             let reads = calls.iter().filter(|c| c.name == "read_file");
-            let reads: Vec<String> = reads.map(|c| c.call_id.clone()).collect();
+            let reads = reads.map(|c| (c.call_id.clone(), start_line(&c.args)));
+            let reads: HashMap<String, usize> = reads.collect();
             let mut results = self.run_tools(conv, calls, &events, &cancel, team).await;
             self.fit_results(conv, &mut results, &reads);
             note_rounds_left(
@@ -1889,10 +1904,7 @@ impl Orchestrator {
             .as_deref()
             .and_then(|p| crate::edits::snapshot(p).ok());
 
-        let mut out = tokio::select! {
-            out = host.call(&call.name, args) => out,
-            () = cancel.cancelled() => ToolOutput::error("cancelled by the user while running"),
-        };
+        let mut out = host.call_until(&call.name, args, cancel).await;
 
         // Recorded even when the tool reports an error: what matters is
         // whether the file changed.
@@ -3265,8 +3277,13 @@ mod tests {
             assert_eq!(first_entries(outline, room), "Outline:\na.rs: fn é");
         }
         assert_eq!(
-            first_lines("é1\né2\né3\n", 9),
-            "é1\né2\n[cut after 2 lines, 1 more follow: call read_file with from_line to go on]"
+            first_lines("é1\né2\né3\n", 9, 1),
+            "é1\né2\n[cut here, 1 more lines follow: call read_file with from_line 3 to go on]"
+        );
+        // Read from line 200 on, the next part starts at 202.
+        assert_eq!(
+            first_lines("é1\né2\né3\n", 9, 200),
+            "é1\né2\n[cut here, 1 more lines follow: call read_file with from_line 202 to go on]"
         );
         let ends = both_ends(&format!("éé{}éé", "x".repeat(50)), 9);
         assert!(
