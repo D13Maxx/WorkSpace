@@ -50,7 +50,8 @@
     "linux": {
       "deb": {
         "depends": ["libayatana-appindicator3-1", "git", "nodejs"],
-        "recommends": ["npm"]
+        "recommends": ["npm"],
+        "preInstallScript": "deb-preinst.sh"
       }
     }
   }

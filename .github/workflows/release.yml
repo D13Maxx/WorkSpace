@@ -23,6 +23,11 @@ jobs:
           - os: ubuntu-22.04
             bundles: deb
     runs-on: ${{ matrix.os }}
+    # Local models run about five times slower without AVX2, FMA and F16C, which
+    # this turns on. Processors without them (most before 2015) cannot run the
+    # result: both installers check first.
+    env:
+      RUSTFLAGS: -C target-cpu=x86-64-v3
     steps:
       - uses: actions/checkout@v4
 
@@ -70,6 +75,8 @@ jobs:
             **Windows:** download the `-setup.exe` and run it. Windows SmartScreen may warn because the installer isn't signed yet: choose *More info → Run anyway*.
 
             **Linux (Ubuntu, Debian, Mint…):** download the `.deb` and install it with `sudo apt install ./Workspace_*.deb`.
+
+            Both need a processor with AVX2, which most since 2015 have.
 
             See the README for what else to install (git, Node, Python, language servers) to use every feature.
           releaseDraft: true

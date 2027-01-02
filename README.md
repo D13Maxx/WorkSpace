@@ -51,6 +51,10 @@ download `Workspace_x.y.z_amd64.deb`, then
 sudo apt install ./Workspace_*_amd64.deb
 ```
 
+Both need a 64-bit processor with AVX2, which most since 2015 have: local models
+are far slower without it. The installers check. For an older computer, build
+Workspace on it instead (see [DEVELOPING.md](DEVELOPING.md)).
+
 ### What else to install
 
 Workspace itself needs nothing else to chat, edit files and run agents. Some
