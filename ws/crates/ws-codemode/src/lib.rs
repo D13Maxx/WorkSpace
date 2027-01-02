@@ -306,7 +306,8 @@ async fn sandbox(
     });
 
     let result = match tokio::time::timeout(limits.wall, work).await {
-        Ok(r) => r,
+        // Outer: a step of the script was cut off, as by a limit.
+        Ok(r) => r.unwrap_or_else(|e| Err(e.to_string())),
         Err(_) => Err(stop_message(STOP_WALL, &limits)),
     };
     // An interrupt surfaces as an opaque exception: say which limit it was.

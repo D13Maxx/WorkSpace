@@ -27,6 +27,8 @@ ws/app/src-tauri/gen/
 ws/app/src-tauri/ua-pipeline/
 # Built by ws/app/scripts/build-rea.mjs (Reverse Engineer Anything, about 200 MB)
 ws/app/src-tauri/rea/
+# Built by ws/app/scripts/build-licenses.mjs
+ws/app/src-tauri/licenses/
 
 
 # Claude Code: local settings and worktrees
