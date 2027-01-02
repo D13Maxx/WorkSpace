@@ -1,6 +1,6 @@
 //! A real model, told of a tool: it must call it, and use what it gives.
 //!
-//! Gated behind `live-model` and never run in CI. Run with the path of a Llama
+//! Gated behind `live-model`, and skipped without a model, as in CI. Run with the path of a Llama
 //! 3.1+ or Qwen instruct GGUF, and `--release`, or it takes very long:
 //!   WS_TEST_GGUF=path/to/model.gguf cargo test -p ws-engine --release \
 //!     --features live-model --test live_model -- --nocapture
@@ -37,7 +37,10 @@ fn tool(name: &str, description: &str, properties: serde_json::Value) -> ToolSpe
 
 #[tokio::test]
 async fn a_real_model_reads_and_writes_through_tools() {
-    let path = std::env::var("WS_TEST_GGUF").expect("WS_TEST_GGUF names a model");
+    let Ok(path) = std::env::var("WS_TEST_GGUF") else {
+        eprintln!("skipping: WS_TEST_GGUF names no model");
+        return;
+    };
     let backend = LocalBackend::start(None).unwrap();
     let began = Instant::now();
     let info = backend
