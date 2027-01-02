@@ -34,6 +34,12 @@ get the context window it reports (OpenRouter and Groq both report one), and a r
 up to a quarter of that window and 32k tokens (gateways charge credit up front
 for the largest reply allowed). A profile you edit yourself wins.
 
+With your own Anthropic or OpenAI key, a chat uses up to 200,000 tokens of the
+model's window and replies of up to 32k tokens, or less where the model takes
+less. The whole chat goes with every message, so a fuller window makes each one
+cost more; raise either in **Settings → Model profiles**. A reply that reaches
+its limit is marked as cut off, and a file it was still writing is not saved.
+
 The picker shows only models that can chat. Models for batch jobs, embeddings,
 pictures or speech are left out, and for OpenRouter so are models your account's
 privacy settings or guardrails refuse. A model its provider is retiring shows
@@ -43,9 +49,8 @@ keeps its last list. If a model picked for the team is no longer on its
 provider's list, **Settings → Team mode** says so, and so does the message box
 when **Coordinate** is ticked.
 
-Model ids are never hardcoded. Anything the provider does not report a context
-window for is marked *unprofiled* and uses conservative defaults until you set
-real values.
+Model ids are never hardcoded. A model is marked *unprofiled* until you set its
+values yourself; if its limits are not known, it uses conservative defaults.
 
 ### What it costs
 

@@ -124,15 +124,35 @@ fn encode_message(msg: &RenderedMessage, req: &BackendRequest) -> Option<Value> 
     Some(json!({"role": role_str(msg.role), "content": content}))
 }
 
-fn thinking_value(mode: ThinkingMode) -> Option<Value> {
-    match mode {
-        ThinkingMode::Off => None,
-        ThinkingMode::Adaptive => Some(json!({"type": "adaptive"})),
-        ThinkingMode::Enabled { budget_tokens } => Some(json!({
-            "type": "enabled",
-            "budget_tokens": budget_tokens,
-        })),
-    }
+/// The models that think only within a budget. Those after them decide for
+/// themselves how much to think, and refuse a budget from 4.7 on, so no new
+/// model joins this list.
+const BUDGET_ONLY: [&str; 9] = [
+    "claude-3",
+    "claude-opus-4-0",
+    "claude-opus-4-1",
+    "claude-opus-4-2",
+    "claude-opus-4-5",
+    "claude-sonnet-4-0",
+    "claude-sonnet-4-2",
+    "claude-sonnet-4-5",
+    "claude-haiku-4-5",
+];
+
+fn thinking_value(req: &BackendRequest) -> Option<Value> {
+    let by_budget = BUDGET_ONLY
+        .iter()
+        .any(|m| req.model.model_id.starts_with(m));
+    let budget = match req.thinking {
+        ThinkingMode::Off => return None,
+        _ if !by_budget => return Some(json!({"type": "adaptive"})),
+        ThinkingMode::Adaptive => 4096,
+        ThinkingMode::Enabled { budget_tokens } => budget_tokens,
+    };
+    // It comes out of the reply, which needs room for the answer too, and the
+    // API takes no less than 1,024.
+    let budget = budget.min(req.max_output_tokens / 4 * 3).max(1024);
+    (budget < req.max_output_tokens).then(|| json!({"type": "enabled", "budget_tokens": budget}))
 }
 
 /// Build the JSON body for `POST /v1/messages`.
@@ -169,7 +189,7 @@ pub fn build_body(req: &BackendRequest, stream: bool) -> Value {
     if is_conversation(req) {
         body["cache_control"] = json!({"type": "ephemeral"});
     }
-    if let Some(thinking) = thinking_value(req.thinking) {
+    if let Some(thinking) = thinking_value(req) {
         body["thinking"] = thinking;
         // Thinking requires temperature to be left at its default; the API
         // rejects an explicit temperature alongside it.
@@ -245,13 +265,30 @@ mod tests {
 
         req.thinking = ThinkingMode::Adaptive;
         assert_eq!(build_body(&req, true)["thinking"]["type"], "adaptive");
+    }
 
-        req.thinking = ThinkingMode::Enabled {
-            budget_tokens: 4096,
+    /// Each model refuses the kind of thinking it does not know.
+    #[test]
+    fn thinking_is_sent_in_the_form_the_model_takes() {
+        let sent = |model: &str, thinking, max_tokens| {
+            let mut req = request(vec![user("hi")], None);
+            req.model = ModelRef::new("anthropic", model);
+            req.thinking = thinking;
+            req.max_output_tokens = max_tokens;
+            build_body(&req, true)["thinking"].clone()
         };
-        let body = build_body(&req, true);
-        assert_eq!(body["thinking"]["type"], "enabled");
-        assert_eq!(body["thinking"]["budget_tokens"], 4096);
+        let budget = |budget_tokens| ThinkingMode::Enabled { budget_tokens };
+        let adaptive = json!({"type": "adaptive"});
+        let enabled = |tokens: u32| json!({"type": "enabled", "budget_tokens": tokens});
+        for new in ["claude-opus-5-6", "claude-sonnet-4-6", "claude-haiku-5-5"] {
+            assert_eq!(sent(new, budget(4096), 32_768), adaptive, "{new}");
+        }
+        let old = "claude-haiku-4-5-20251001";
+        assert_eq!(sent(old, budget(8192), 32_768), enabled(8192));
+        assert_eq!(sent(old, ThinkingMode::Adaptive, 32_768), enabled(4096));
+        // The budget must leave room for the answer, and be 1,024 at least.
+        assert_eq!(sent(old, budget(4096), 4096), enabled(3072));
+        assert_eq!(sent(old, budget(4096), 1024), Value::Null);
     }
 
     #[test]

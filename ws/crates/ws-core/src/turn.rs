@@ -1427,6 +1427,14 @@ impl Orchestrator {
         }))
     }
 
+    /// Why a reply that ran into its limit stops where it does.
+    fn cut_off(&self, target: &ModelRef) -> String {
+        let limit = self.profiles.capabilities(target).max_output_tokens;
+        format!(
+            "the reply was cut off at its limit of {limit} tokens, so a file or command it was still writing was not saved or run. Ask it to go on in smaller steps, or raise Max output for this model in Settings"
+        )
+    }
+
     async fn turn_loop<'s>(
         &'s self,
         conv: ConvId,
@@ -2529,6 +2537,12 @@ impl Orchestrator {
                         "\n\n({agent} was stopped after {MAX_AGENT_ROUNDS} rounds of tool calls, so its task may be unfinished. {again})"
                     ));
                 }
+                if stop == StopReason::MaxTokens {
+                    report.push_str(&format!(
+                        "\n\n({agent}'s task is unfinished: {}.)",
+                        self.cut_off(&target)
+                    ));
+                }
                 // The coordinator should know another model finished the work.
                 return ToolOutput::ok(if target == first {
                     report
@@ -2908,6 +2922,15 @@ impl Orchestrator {
         if cancel.is_cancelled() && failure.is_none() {
             stop = StopReason::Cancelled;
         }
+        if stop == StopReason::MaxTokens && failure.is_none() {
+            failure = Some(self.cut_off(&target));
+            for c in &mut calls {
+                // Half a call is not JSON, which some servers refuse to get back.
+                if serde_json::from_str::<serde_json::Value>(&c.args).is_err() {
+                    c.args = "{}".to_owned();
+                }
+            }
+        }
 
         for c in &mut calls {
             c.call_id = unique_id(&c.call_id);
@@ -3010,8 +3033,8 @@ enum Step {
     Dropped { reply: MsgId, error: String },
 }
 
-/// What a call left without a result is told, when Workspace closed mid-call.
-const NOT_FINISHED: &str = "Workspace closed before this call finished, so it has no result.";
+/// What a call left without a result is told.
+const NOT_FINISHED: &str = "This call did not finish: the reply making it was cut off at its length limit, or Workspace closed. If it was writing something long, write it in smaller parts.";
 
 /// Give every tool call a result. Workspace closing between a reply and its
 /// calls' results (a team's lead is nearly always waiting on wait_for_team)

@@ -262,9 +262,9 @@ export function rememberModel(backend: string, modelId: string, key = LAST_MODEL
   }
 }
 
-/** A Claude Sonnet if there is one, else any Claude, else the first model. */
+/** The newest Claude Sonnet if there is one, else any Claude, else the first model. Models come sorted by name, so the newest is last. */
 export const claudeFirst = (models: ModelOption[]) =>
-  models.find((m) => m.backend === "anthropic" && m.model_id.includes("sonnet")) ?? models.find((m) => m.backend === "anthropic") ?? models[0];
+  models.filter((m) => m.backend === "anthropic" && m.model_id.includes("sonnet")).pop() ?? models.find((m) => m.backend === "anthropic") ?? models[0];
 
 /** The model last picked, if it is still on offer; else `fallback`'s choice. */
 export function preferredModel(models: ModelOption[], fallback: (models: ModelOption[]) => ModelOption | undefined, key = LAST_MODEL) {

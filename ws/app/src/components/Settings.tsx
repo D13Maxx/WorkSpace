@@ -135,8 +135,9 @@ function ProfileSection({
     <section>
       <h3>Model profiles</h3>
       <p className="muted">
-        What each model accepts. Nothing is hardcoded: a model stays marked <em>unprofiled</em>,
-        on conservative defaults, until you set real values here.
+        What each model accepts. A model stays marked <em>unprofiled</em>, on the limits its
+        provider gives or on cautious ones, until you set your own here. Chats use up to 200,000
+        tokens of a Claude or OpenAI model&apos;s window: more costs more with every message.
       </p>
 
       <select
@@ -152,7 +153,7 @@ function ProfileSection({
         <div className="profile-form">
           {model.unprofiled && (
             <p className="warn-block">
-              This model is using guessed values. A context window set too high will produce
+              You have not set these values. A context window set too high will produce
               errors from the provider; too low will summarise sooner than necessary.
             </p>
           )}
@@ -192,9 +193,9 @@ function ProfileSection({
               value={profile.thinking}
               onChange={(e) => edit({ thinking: e.target.value as ModelProfile["thinking"] })}
             >
-              <option value="off">Off</option>
-              <option value="adaptive">Adaptive (the provider decides)</option>
-              <option value="enabled">Enabled with a budget</option>
+              <option value="off">Not asked for (newer Claude models think anyway)</option>
+              <option value="adaptive">Adaptive (the model decides)</option>
+              <option value="enabled">With a budget (newer Claude models decide instead)</option>
             </select>
           </label>
 

@@ -227,7 +227,7 @@ await settle();
 assert.deepEqual([...called("create_conversation"), ...called("send_message")], []);
 assert.equal(dialogs.length, 1);
 answer = "Ok";
-replies.list_models = () => [model("anthropic", "claude-opus-9", true), model("anthropic", "claude-sonnet-9", true)];
+replies.list_models = () => ["claude-opus-9", "claude-sonnet-8", "claude-sonnet-9"].map((id) => model("anthropic", id, true));
 await refreshModels();
 assert.deepEqual(called("switch_model").map((c) => [c.conversation, c.modelId]), [["New conversation", "claude-sonnet-9"]]);
 assert.ok(![...page.querySelectorAll("main option")].some((o) => o.textContent === "No model yet"));

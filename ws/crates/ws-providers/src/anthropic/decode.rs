@@ -312,7 +312,8 @@ impl AnthropicDecoder {
         if let Some(reason) = v.pointer("/delta/stop_reason").and_then(Value::as_str) {
             self.stop_reason = Some(match reason {
                 "end_turn" => StopReason::EndTurn,
-                "max_tokens" => StopReason::MaxTokens,
+                // Out of room for the reply, or in the whole window.
+                "max_tokens" | "model_context_window_exceeded" => StopReason::MaxTokens,
                 "stop_sequence" => StopReason::StopSequence,
                 "tool_use" => StopReason::ToolUse,
                 other => StopReason::Other(other.to_owned()),

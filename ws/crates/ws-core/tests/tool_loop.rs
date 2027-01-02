@@ -2345,3 +2345,66 @@ async fn a_model_that_works_alone_gets_what_fits_it() {
     assert!(found.starts_with("line 1\n") && found.contains("line 5000"));
     assert!(found.len() < 8192 * 3 / 8 + 200, "{}", found.len());
 }
+
+fn cut_off() -> Scripted {
+    Scripted::CutOff {
+        text: "Writing it now.".to_owned(),
+        call: (
+            "w1".to_owned(),
+            "write_file".to_owned(),
+            r#"{"path":"main.rs","content":"fn ma"#.to_owned(),
+        ),
+    }
+}
+
+/// A file that did not fit in the reply was never written: the user hears so,
+/// now and on opening the chat again, and the model can go on.
+#[tokio::test]
+async fn a_reply_cut_off_at_its_limit_says_so() {
+    let h = harness(vec![cut_off(), Scripted::Text(vec!["right".to_owned()])]);
+    let conv = h.conversation();
+    let events = run(&h, conv, true).await;
+
+    assert!(h.tools.calls.lock().unwrap().is_empty());
+    let failed = events.iter().any(
+        |e| matches!(e, TurnEvent::Failed { error, .. } if error.contains("256 tokens") && error.contains("cut off")),
+    );
+    assert!(failed, "{events:?}");
+    let saved = h.store.lock().unwrap().load_active_path(conv).unwrap();
+    let last = saved.last().unwrap();
+    assert!(
+        matches!(&last.status, ws_context::MsgStatus::Failed { reason } if reason.contains("cut off"))
+    );
+    assert!(last.parts.contains(&Part::text("Writing it now.")));
+
+    h.orch
+        .append_user_message(conv, vec![Part::text("go on")])
+        .unwrap();
+    run(&h, conv, true).await;
+    let request = h.backend.requests().pop().unwrap();
+    for part in request.view.messages.iter().flat_map(|m| &m.parts) {
+        if let Part::ToolCall { args_json, .. } = part {
+            assert_eq!(
+                args_json, "{}",
+                "half a JSON text is refused by some servers"
+            );
+        }
+    }
+    assert!(heard(&request, "cut off"), "the model is not told why");
+}
+
+#[tokio::test]
+async fn a_helper_cut_off_at_its_limit_does_not_report_success() {
+    let h = harness_with(
+        vec![
+            dispatch("d1", "worker"),
+            cut_off(),
+            Scripted::Text(vec!["noted".to_owned()]),
+        ],
+        worker_agents(),
+    );
+    let conv = h.conversation();
+    run(&h, conv, true).await;
+    let request = h.backend.requests().pop().unwrap();
+    assert!(heard(&request, "Writing it now.") && heard(&request, "cut off"));
+}
